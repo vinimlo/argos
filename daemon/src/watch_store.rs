@@ -280,6 +280,9 @@ impl Daemon {
                         previous_wait: seen.and_then(|s| s.previous_wait.clone()),
                         typed_by_him: seen.is_some_and(|s| watch::typed_by_him(s, last_input)),
                         turns_without_line: turns.map_or(0, |a| a.without_line),
+                        background: (open && inner.forked.contains(&r.key))
+                            .then(|| r.claude_session_id.clone())
+                            .flatten(),
                         line,
                     }
                 })

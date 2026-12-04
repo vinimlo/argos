@@ -113,14 +113,20 @@
 		border-top: 1px solid var(--line);
 	}
 
+	// The state sits right of the title while the title keeps room for its words (9em); in a narrower
+	// column it goes under the title, and a long session's name wraps. A state on one line in a column
+	// of its own once took the whole row and left the title a letter per line (01/12).
 	.front header {
-		display: grid;
-		grid-template-columns: minmax(0, 1fr) auto;
-		gap: 12px;
+		display: flex;
+		flex-wrap: wrap;
+		justify-content: space-between;
 		align-items: baseline;
+		gap: 4px 12px;
 	}
 
 	h3 {
+		flex: 1 1 0;
+		min-width: min(100%, 9em);
 		margin: 0;
 		font: 500 21px/1.25 var(--read-title);
 		color: var(--strong);
@@ -131,8 +137,13 @@
 		display: inline-flex;
 		align-items: center;
 		gap: 6px;
+		min-width: 0;
 		font-size: 13.5px;
-		white-space: nowrap;
+		overflow-wrap: anywhere;
+
+		svg {
+			flex: none;
+		}
 
 		&.going {
 			color: var(--work);

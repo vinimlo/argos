@@ -41,9 +41,15 @@ pub const TIMEOUT: Duration = Duration::from_secs(5);
 /// that stays open, as Claude Code's does, unless `in` is a fifo, which the test closes.
 /// `send <argosd> <home> <by> <name> <file>` runs `argosd send <name> --by <by>` from inside the
 /// session with that file on standard input, as the plugin's hook does; what it printed lands in
-/// `<file>.out` and `<file>.err`, its code in `<file>.code`, and it prints `send-exit:<code>`. After `stubborn`, `/exit`
+/// `<file>.out` and `<file>.err`, its code in `<file>.code`, and it prints `send-exit:<code>`.
+/// `wire <socket> <file>` sends the JSON lines of that file on the socket with `nc -U`, from
+/// inside the session, as a client of argosd that is no tool of it; the replies land in
+/// `<file>.out`, and `<file>.code` says it is done. After `stubborn`, `/exit`
 /// prints `exit-ignored` and the stand-in stays, as a Claude Code that does not close. `hup <file>`
 /// makes a hang-up take 1 s, marked in that file; after `deaf`, a hang-up does nothing.
+/// `open <argosd> <home> <name> <cwd> <file> [args]` runs `argosd open` from inside the session,
+/// with a prompt on standard input and `args` after it; what it printed lands in the file, its exit
+/// code in `<file>.code`, and it prints `open-exit:<code>`.
 pub const FAKE_CLAUDE: &str = r#"#!/bin/sh
 if [ "$1" = plugin ]; then   # Claude Code's plugin commands: noted, and done
   printf '%s|%s\n' "${CLAUDE_CONFIG_DIR-}" "$*" >> "$HOME/plugin-calls.txt"; exit 0
@@ -69,6 +75,7 @@ while IFS= read -r line; do
     size) stty size ;;
     inner) sleep 30 & echo "inner:$!" ;;
     titulo) printf '\033]0;\342\234\263 novo-nome\007' ;;
+    rotulo) printf '\033]0;\342\227\220 Login no Safari com sess\303\243o expirada\007' ;;   # a title of a conversation with no name
     quiet) stty -echo ;;
     "draw "*) cat "${line#draw }" ;;
     "turn "*) set -- ${line#turn }   # turn <argosd> <home> <row key> <conversation> <file> [pendencias]
@@ -93,9 +100,15 @@ while IFS= read -r line; do
     "vaga "*) set -- ${line#vaga }   # vaga <argosd> <home> <key> <log>: argosd vaga, from inside
       ARGOS_HOME=$2 "$1" vaga fundo --chave "$3" -- /bin/sh -c "echo start-$3 >> $4" > /dev/null 2>&1 &
       echo "vaga-sent:$3" ;;
+    "marca "*) set -- ${line#marca }   # marca <argosd> <home> <label>: a light command's slot, held by this shell
+      ARGOS_HOME=$2 "$1" vaga leve --segura $$ --rotulo "$3" > /dev/null 2>&1
+      echo "marca-sent:$3" ;;
     "send "*) set -- ${line#send }   # send <argosd> <home> <by> <name> <file>: argosd send, from inside
       ARGOS_HOME=$2 "$1" send "$4" --by "$3" < "$5" > "$5.out" 2> "$5.err"
       code=$?; echo "$code" > "$5.code"; echo "send-exit:$code" ;;
+    "wire "*) set -- ${line#wire }   # wire <socket> <file>: the JSON lines of <file> on the socket, from inside
+      (cat "$2"; sleep 2) | timeout 4 nc -U "$1" > "$2.out" 2> /dev/null
+      echo done > "$2.code"; echo "wire-done" ;;
     stubborn) stubborn=1 ;;
     "hup "*) echo hup-set   # hup <file>: a hang-up is marked `hup <pid>`, and 1 s later `out <pid>`
       exec sh -c 'trap "echo hup \$\$ >> \"\$1\"; sleep 1; echo out \$\$ >> \"\$1\"; exit 0" HUP
@@ -107,6 +120,10 @@ while IFS= read -r line; do
       echo "drain-exit:$?" ;;
     deaf) echo deaf-set   # deaf: the hang-up is ignored, for 30 s
       exec sh -c 'trap "" HUP; i=0; while [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done' ;;
+    "open "*) set -- ${line#open }   # open <argosd> <home> <name> <cwd> <file> [args]: argosd open from inside
+      a=$1 h=$2 n=$3 c=$4 f=$5; shift 5
+      echo "pedido inventado" | ARGOS_HOME=$h "$a" open "$n" "$c" --prompt-file - "$@" > "$f" 2>&1
+      rc=$?; echo "$rc" > "$f.code"; echo "open-exit:$rc" ;;
     /exit) [ -n "${stubborn-}" ] && echo "exit-ignored" || exit 0 ;;
     *) echo "eco:$line" ;;
   esac
@@ -605,6 +622,43 @@ pub fn reply_error(m: &Message) -> Option<String> {
     }
 }
 
+/// The closed rows a Retomar todas left out, and the offer that brings them.
+pub fn older_of(m: &Message) -> (Option<usize>, Option<String>) {
+    match m {
+        Message::Reply {
+            older_left,
+            older_offer,
+            ..
+        } => (*older_left, older_offer.clone()),
+        other => panic!("not a reply: {other:?}"),
+    }
+}
+
+/// A Retomar todas that brings every closed row it may, as his two clicks do: the plain request,
+/// then, when it left older rows out, the one that answers its offer.
+pub fn resume_everything(c: &mut TestClient) -> Message {
+    let first = c.request(Request::ResumeAll { older: None });
+    match older_of(&first).1 {
+        Some(offer) => c.request(Request::ResumeAll { older: Some(offer) }),
+        None => first,
+    }
+}
+
+/// The same, for the sessions of `profile`.
+pub fn resume_profile_everything(c: &mut TestClient, profile: &str) -> Message {
+    let first = c.request(Request::ResumeProfile {
+        profile: profile.into(),
+        older: None,
+    });
+    match older_of(&first).1 {
+        Some(offer) => c.request(Request::ResumeProfile {
+            profile: profile.into(),
+            older: Some(offer),
+        }),
+        None => first,
+    }
+}
+
 pub fn reply_key(m: &Message) -> Option<String> {
     match m {
         Message::Reply { key, .. } => key.clone(),
@@ -694,7 +748,13 @@ impl TestClient {
         | Request::ConfirmAnswer { nonce, .. }
         | Request::RemoteKeyRemove { nonce, .. }
         | Request::ProfileCreate { nonce, .. }
+        | Request::GroupCreate { nonce, .. }
+        | Request::GroupEdit { nonce, .. }
+        | Request::GroupRemove { nonce, .. }
         | Request::Asks { nonce, .. }
+        | Request::Today { nonce, .. }
+        | Request::TodaySeen { nonce, .. }
+        | Request::TodayKeep { nonce, .. }
         | Request::Pages { nonce, .. }
         | Request::Pause { nonce }
         | Request::PauseResume { nonce }
@@ -997,6 +1057,7 @@ impl TestClient {
             prompt: prompt.map(String::from),
             folders: vec![],
             nonce: String::new(),
+            auto_title: false,
         })
     }
 
@@ -1008,6 +1069,7 @@ impl TestClient {
             prompt: None,
             folders: vec![],
             nonce: String::new(),
+            auto_title: false,
         });
         assert_eq!(reply_error(&reply), None);
         reply_key(&reply).expect("a new session has a key")
@@ -1025,8 +1087,12 @@ impl TestClient {
     }
 
     /// The sessions as a window that connects now sees them.
+    /// The connection is closed after: a test that polls it would otherwise run out of descriptors.
     pub fn current(sock: &Path) -> Vec<SessionView> {
-        TestClient::connect(sock).next_sessions(|_| true)
+        let mut c = TestClient::connect(sock);
+        let sessions = c.next_sessions(|_| true);
+        c.close();
+        sessions
     }
 
     /// Attaches and returns the screen's bytes.

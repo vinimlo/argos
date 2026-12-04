@@ -11,7 +11,8 @@ use argos_core::proto::Request;
 use argos_core::registry::Registry;
 use argos_core::sleep::NOT_ASLEEP;
 use support::{
-    Opts, TIMEOUT, TestClient, TestDaemon, comes_true_within, reply_error, view, write_janus,
+    Opts, TIMEOUT, TestClient, TestDaemon, comes_true_within, reply_error, resume_everything, view,
+    write_janus,
 };
 
 const ID: &str = "f2a9c4e7-1b3d-4f6e-9a8c-2d4b6f8e0a17";
@@ -100,6 +101,28 @@ fn argos_wake_brings_it_back_with_the_same_conversation() {
     });
     c.attach(&key, 0, 0);
     c.wait_text(&key, &format!("args:--resume {ID} -n parada"));
+}
+
+#[test]
+fn argos_wake_goes_past_the_awake_cap() {
+    // 03/12: the posts and centrals, which never sleep, held the 20 awake for good and every
+    // wake waited behind them. His decision: a single row woken goes past the awake; a
+    // "Retomar todas" keeps the cap (`an_offer_answered_once_answers_no_second_request` holds
+    // its rows with the cap at 0).
+    let d = TestDaemon::start(Opts {
+        sleep_after_secs: Some(1),
+        waves_awake_max: Some(0),
+        ..Opts::default()
+    });
+    let mut c = d.client();
+    let key = idle(&d, &mut c, "parada", ID);
+    assert!(comes_true_within(TIMEOUT, || asleep(&d, &key)));
+    let by = awake(&d, &mut c);
+    let (answer, error) = wake(&d, &mut c, &by, "parada");
+    assert!(!error, "{answer}");
+    c.next_sessions_within(Duration::from_secs(5), |s| {
+        s.iter().any(|v| v.key == key && v.open && !v.asleep)
+    });
 }
 
 #[test]
@@ -197,7 +220,7 @@ fn retomar_todas_leaves_a_sleeping_row_asleep() {
     let mut c = d.client();
     let key = idle(&d, &mut c, "parada", ID);
     assert!(comes_true_within(TIMEOUT, || asleep(&d, &key)));
-    assert_eq!(reply_error(&c.request(Request::ResumeAll)), None);
+    assert_eq!(reply_error(&resume_everything(&mut c)), None);
     std::thread::sleep(Duration::from_millis(500));
     assert!(asleep(&d, &key));
 }

@@ -12,7 +12,9 @@ use argos_core::launch::Launch;
 use argos_core::pause;
 use argos_core::registry::{Record, RegistryError};
 use argos_core::terminal::RUNNING;
+use argos_core::waves;
 
+use crate::central::now_ms;
 use crate::server::{Daemon, Inner, OPEN_OUTSIDE, now};
 use crate::session::lock;
 use crate::terminal::{hang_up, running};
@@ -136,6 +138,7 @@ impl Daemon {
             Launch::Resume {
                 claude_session_id: id,
                 name: &r.name,
+                auto_title: r.auto_title,
             }
         };
         if let Err(e) = self.launch(&mut inner, key, &launch, &r.cwd, r.central) {
@@ -155,18 +158,27 @@ impl Daemon {
         Ok(())
     }
 
-    /// Every closed session that has a conversation and its folder, into the queue of the waves.
-    /// No error when there is none; a session that does not open is named in the log, and the
-    /// others still open. A session whose id no account wrote down (closed before its first
-    /// message: every session has an id from birth) stays closed, and its own "retomar" is still
-    /// there.
-    pub(crate) fn resume_all(&self, profile: Option<&str>) -> Result<(), String> {
+    /// Every closed session the restart this life began with closed (`Record::back`) that has a
+    /// conversation and its folder, into the queue of the waves (on 01/12, 23:04, 31 rows of
+    /// older restarts came with the ones of the last). The others it leaves out it counts, and
+    /// keeps as an offer whose id the reply carries: a second request that sends that id back
+    /// brings them too, only while they are still those rows, of that profile, in this life
+    /// (`waves::older_answers`); any other answer brings nothing and hears why. No error when
+    /// there is none; a session that does not open is named in the log, and the others still
+    /// open. A session whose id no account wrote down (closed before its first message: every
+    /// session has an id from birth) stays closed, and its own "retomar" is still there.
+    pub(crate) fn resume_all(
+        &self,
+        profile: Option<&str>,
+        older: Option<&str>,
+    ) -> Result<(usize, Option<String>), String> {
         let table = self.profile_table().unwrap_or_default();
         let accounts = self.claude_accounts();
         let written_down = |id: &String| written(&accounts, id) != Some(false);
-        let keys: Vec<String> = {
-            let inner = lock(&self.inner);
-            inner
+        let (keys, left, offer) = {
+            let mut guard = lock(&self.inner);
+            let inner = &mut *guard;
+            let rows: Vec<(String, bool)> = inner
                 .registry
                 .records
                 .iter()
@@ -186,15 +198,44 @@ impl Daemon {
                         })
                         && r.claude_session_id.as_ref().is_some_and(written_down)
                         && Path::new(&r.cwd).is_dir()
-                        && (!r.central || self.central_blocked(&inner, r).is_none())
+                        && (!r.central || self.central_blocked(inner, r).is_none())
                 })
-                .map(|r| r.key.clone())
-                .collect()
+                .map(|r| (r.key.clone(), r.back))
+                .collect();
+            let mut others: Vec<String> = rows
+                .iter()
+                .filter(|(_, back)| !back)
+                .map(|(key, _)| key.clone())
+                .collect();
+            others.sort();
+            let kept = inner.waves.older_offer.take();
+            let answered = match older {
+                None => false,
+                Some(asked) if waves::older_answers(kept.as_ref(), asked, profile, &others) => true,
+                Some(_) => return Err(waves::OLDER_CHANGED.to_string()),
+            };
+            let keys: Vec<String> = rows
+                .iter()
+                .filter(|(_, back)| waves::resume_all_takes(*back, answered))
+                .map(|(key, _)| key.clone())
+                .collect();
+            let left = rows.len() - keys.len();
+            let offer = (left > 0).then(|| {
+                inner.waves.offers += 1;
+                let id = format!("{}-{}", now_ms(), inner.waves.offers);
+                inner.waves.older_offer = Some(waves::OlderOffer {
+                    id: id.clone(),
+                    profile: profile.map(str::to_string),
+                    keys: others,
+                });
+                id
+            });
+            (keys, left, offer)
         };
         // In waves, not all at once: on 25/11 it spawned 14 Claude Codes in one second, and the
         // Mac paged for 26 minutes (`waves`).
         self.queue_resumes(keys);
-        Ok(())
+        Ok((left, offer))
     }
 
     /// At a Janus tick: the conversation ids of closed rows that are due (`conversation::due`)
@@ -367,7 +408,9 @@ impl Daemon {
     /// whose terminal runs a command at this instant leaves only with `force`, and without it
     /// nothing changes (`RUNNING`): what the registry refuses is said first, and the terminal is
     /// asked only of a row that would leave.
-    pub(crate) fn dismiss(&self, key: &str, force: bool) -> Result<usize, String> {
+    pub(crate) fn dismiss(&self, key: &str, force: bool) -> Result<(usize, Vec<String>), String> {
+        // Read before the lock, for the messages that go back (`return_left`).
+        let table = self.profile_table().unwrap_or_default();
         let mut inner = lock(&self.inner);
         let r = record(&inner, key)?;
         let gone = self.central_gone(&r);
@@ -380,11 +423,12 @@ impl Daemon {
         inner.activity.remove(key);
         inner.title_seen.remove(key);
         hang_up(&inner.terminals, key);
-        let mail_left = self.sleep_forget(&mut inner, key);
+        let mail = self.return_left(&mut inner, &table, &r);
+        self.sleep_forget(&mut inner, key);
         self.pages_forget(&inner, key, r.claude_session_id.as_deref());
         eprintln!("argosd: sessão {} tirada do trilho ({})", r.number, r.name);
         self.changed(&mut inner);
-        Ok(mail_left)
+        Ok(mail)
     }
 }
 

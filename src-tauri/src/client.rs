@@ -197,7 +197,13 @@ impl Client {
             | Request::ConfirmAnswer { nonce, .. }
             | Request::RemoteKeyRemove { nonce, .. }
             | Request::ProfileCreate { nonce, .. }
+            | Request::GroupCreate { nonce, .. }
+            | Request::GroupEdit { nonce, .. }
+            | Request::GroupRemove { nonce, .. }
             | Request::Asks { nonce, .. }
+            | Request::Today { nonce, .. }
+            | Request::TodaySeen { nonce, .. }
+            | Request::TodayKeep { nonce, .. }
             | Request::Pages { nonce, .. }
             | Request::Pause { nonce }
             | Request::PauseResume { nonce }
@@ -210,8 +216,9 @@ impl Client {
             | Request::Input { .. }
             | Request::Resize { .. }
             | Request::Resume { .. }
-            | Request::ResumeAll
+            | Request::ResumeAll { .. }
             | Request::Wake { .. }
+            | Request::Unqueue { .. }
             | Request::Send { .. }
             | Request::ResumeProfile { .. }
             | Request::Rename { .. }

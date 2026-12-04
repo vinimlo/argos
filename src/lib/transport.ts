@@ -8,7 +8,7 @@ import type { Note, NoteOutcome } from './note';
 import type { DaemonEvent } from './types';
 
 /** The reply to a request: the background process's error phrase, or the key it acted on. */
-export type Reply = { error: string | null; key: string | null; mail_left?: number };
+export type Reply = { error: string | null; key: string | null; mail_left?: number; mail_lost?: string[]; older_left?: number; older_offer?: string };
 
 /** Where a link went: the file the reading column takes, or why nothing opened; neither once `open` took it. */
 export type LinkOutcome = { read: string | null; error: string | null };
@@ -66,7 +66,7 @@ export function tauriTransport(): Transport {
 				const reply = await invoke<Reply>('request', {
 					body
 				});
-				return { error: reply.error ?? null, key: reply.key ?? null, mail_left: reply.mail_left };
+				return { error: reply.error ?? null, key: reply.key ?? null, mail_left: reply.mail_left, mail_lost: reply.mail_lost, older_left: reply.older_left, older_offer: reply.older_offer };
 			} catch (e) {
 				return { error: String(e), key: null };
 			}

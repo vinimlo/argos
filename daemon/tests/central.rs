@@ -12,7 +12,8 @@ use argos_core::proto::Request;
 use argos_core::registry::Registry;
 use support::{
     Opts, PROMPT_READY, TIMEOUT, TestClient, TestDaemon, alive, cli, comes_true_within,
-    left_behind, now_ms, reply_error, reply_key, stop_calls, view, write_janus, write_janus_with,
+    left_behind, now_ms, reply_error, reply_key, resume_everything, resume_profile_everything,
+    stop_calls, view, write_janus, write_janus_with,
 };
 
 const ITERM_OPEN: &str = "A central do iTerm está aberta; feche-a antes.";
@@ -644,7 +645,7 @@ fn an_iterm_central_opened_after_ours_fell_is_respected() {
         let reply = c.request(request);
         assert_eq!(reply_error(&reply).as_deref(), Some(ITERM_OPEN));
     }
-    assert_eq!(reply_error(&c.request(Request::ResumeAll)), None);
+    assert_eq!(reply_error(&resume_everything(&mut c)), None);
     assert!(!view(&TestClient::current(&d.socket()), &key).open);
 }
 
@@ -762,9 +763,7 @@ fn a_central_whose_profile_left_is_never_resumed() {
     write_janus(&d.paths.janus_dir, ID, "waiting", Some("finished"), pid);
     c.next_sessions(|s| view(s, &other).claude_session_id.as_deref() == Some(ID));
     rewrite_table(&d, "padrao\tworkspace\n");
-    let refused = c.request(Request::ResumeProfile {
-        profile: "workspace".into(),
-    });
+    let refused = resume_profile_everything(&mut c, "workspace");
     assert_eq!(reply_error(&refused), None);
     c.attach(&other, 100, 30);
     c.wait_text(&other, CENTRAL_ARGS);

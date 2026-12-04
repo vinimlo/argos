@@ -64,14 +64,24 @@ pub fn claude_args(launch: &Launch, folders: &[String]) -> Result<Vec<String>, S
             claude_session_id,
             name,
             prompt: p,
+            auto_title,
         } => {
-            args.extend([s("--session-id"), s(claude_session_id), s("-n"), s(name)]);
+            args.extend([s("--session-id"), s(claude_session_id)]);
+            if !auto_title {
+                args.extend([s("-n"), s(name)]);
+            }
             prompt(&mut args, *p);
         }
         Launch::Resume {
             claude_session_id,
             name,
-        } => args.extend([s("--resume"), s(claude_session_id), s("-n"), s(name)]),
+            auto_title,
+        } => {
+            args.extend([s("--resume"), s(claude_session_id)]);
+            if !auto_title {
+                args.extend([s("-n"), s(name)]);
+            }
+        }
         Launch::Post {
             name,
             model,
@@ -350,6 +360,7 @@ mod tests {
                 claude_session_id: "0b0e3d8e-1c1a-4c43-9a63-2b4a3c3f0e11",
                 name: "estudo",
                 prompt: Some(prompt),
+                auto_title: false,
             },
             &[],
         )
@@ -387,6 +398,7 @@ mod tests {
             &Launch::Resume {
                 claude_session_id: "0b0e3d8e-1c1a-4c43-9a63-2b4a3c3f0e11",
                 name: "x",
+                auto_title: false,
             },
             &folders,
         )

@@ -334,6 +334,10 @@ pub struct Session {
     /// Set once a column terminal's row left the rail (`cut_off`): nothing more is written to it
     /// nor sized, whatever was already on its way. Shared with the write thread; never unset.
     cut: Arc<AtomicBool>,
+    /// The row's name while its window is attached to a conversation it sent into Claude Code's
+    /// background (`forked`), set at each look at Janus: nothing argos types goes in unless the
+    /// box at the end of the screen names that row (`input_box::box_name`, `names_row`).
+    background: Mutex<Option<String>>,
 }
 
 fn clamp(cols: u16, rows: u16) -> (NonZeroU16, NonZeroU16) {
@@ -408,6 +412,7 @@ impl Session {
             pty: Mutex::new(None),
             last_input: Mutex::new(None),
             cut: Arc::new(AtomicBool::new(false)),
+            background: Mutex::new(None),
         })
     }
 
@@ -743,6 +748,22 @@ impl Session {
         lock(&self.pty).as_ref().and_then(|p| p.last_key)
     }
 
+    /// The row's name while its window is attached to a conversation in Claude Code's
+    /// background; None when it is not.
+    pub fn set_background(&self, row: Option<String>) {
+        *lock(&self.background) = row;
+    }
+
+    /// Whether its window is attached to a conversation in the background and the screen does
+    /// not end with a box that names the row: the agent view, another session's box, a screen
+    /// argos does not know. Nothing is typed then; it fails closed, whatever the screen's words.
+    pub fn off_its_conversation(&self) -> bool {
+        let Some(row) = lock(&self.background).clone() else {
+            return false;
+        };
+        !input_box::box_name(&self.rows()).is_some_and(|name| input_box::names_row(&name, &row))
+    }
+
     /// Whether the program's input box is known to be empty (`Pty::box_empty`).
     pub fn box_empty(&self) -> bool {
         let drawn = self.empty_box_drawn();
@@ -762,6 +783,11 @@ impl Session {
     /// the text, then its Enter as a key of its own. False when the process is gone or the box
     /// may hold text.
     pub fn type_command(&self, text: &str) -> bool {
+        // Claude Code's agent view has a box like a conversation's, and its Enter starts a new
+        // background session: nothing argos types belongs there, whatever the key count says.
+        if input_box::agent_view(&self.rows()) || self.off_its_conversation() {
+            return false;
+        }
         let drawn = self.empty_box_drawn();
         let mut pty = lock(&self.pty);
         let Some(pty) = pty.as_mut().filter(|p| p.box_empty(drawn)) else {

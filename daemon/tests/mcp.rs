@@ -306,6 +306,7 @@ fn initialize_says_how_to_use_the_tools() {
         "argos_open",
         "argos_end",
         "argos_wake",
+        "argos_unqueue",
         "argos_send",
         "argos_remind",
         "dormindo",
@@ -345,6 +346,7 @@ fn initialize_says_how_to_use_the_tools() {
             "argos_open",
             "argos_end",
             "argos_wake",
+            "argos_unqueue",
             "argos_send",
             "argos_remind",
             "argos_pending",
@@ -1322,5 +1324,8 @@ fn argos_queue_reads_the_work_queue() {
     let mut m = Mcp::start(&d, Some(&forja), d.dir.path(), &no_duckos());
     let (text, error) = m.tool("argos_queue", json!({}));
     assert!(!error, "{text}");
-    assert_eq!(text, "sessao: 0 de 3 vagas\nfundo: 0 de 1 vaga\n");
+    assert_eq!(
+        text,
+        "sessao: 0 de 3 vagas\nfundo: 0 de 1 vaga\nlocal: 0 de 2 vagas\nleve: 0 rodando, sem teto\n"
+    );
 }

@@ -153,7 +153,12 @@ pub fn parent_id() -> u32 {
 
 /// The parent of `pid`, or None (gone, or nothing can say).
 pub fn parent_of(pid: u32) -> Option<u32> {
-    #[cfg(unix)]
+    // The kernel's own record where there is one: a `ps` per step was most of a queue ticket.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        crate::procs::parent_by_kernel(pid).filter(|p| *p != pid)
+    }
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
     {
         std::process::Command::new("/bin/ps")
             .args(["-o", "ppid=", "-p", &pid.to_string()])

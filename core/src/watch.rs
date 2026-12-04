@@ -69,6 +69,9 @@ pub struct Session {
     pub typed_by_him: bool,
     /// Turns since its last line.
     pub turns_without_line: u32,
+    /// The conversation it runs in Claude Code's background, when its window is attached to one
+    /// it sent there (a fork): the window keeps the row's name and an inbox no turn reads.
+    pub background: Option<String>,
 }
 
 /// One open request of his, as the rules read it.
@@ -248,8 +251,9 @@ const DAY: i64 = 86_400;
 /// A line that says the work is over.
 const CALM: [&str; 2] = ["feito", "livre"];
 /// The notice's order: `na-central` first, the step he waits for.
-const ALERTS: [&str; 11] = [
+const ALERTS: [&str; 12] = [
     "na-central",
+    "no-fundo",
     "parada",
     "presa",
     "retomada",
@@ -502,11 +506,19 @@ fn ask_rules(f: &Facts, out: &mut Vec<Found>) {
     }
 }
 
-/// Every exception that holds now. The central and a closed session are read by no session rule.
+/// Every exception that holds now. The central and a closed session are read by no session rule;
+/// `no-fundo` reads the central alone.
 pub fn evaluate(f: &Facts) -> Vec<Found> {
     let mut out = Vec::new();
     for s in f.sessions.iter().filter(|s| s.alive && !s.central) {
         session_rules(s, &f.sessions, f.now, f.offset, &mut out);
+    }
+    // The central's own: its conversation went into Claude Code's background, where a
+    // SendMessage to its name does not reach it. Another line he may have sent there on purpose.
+    for s in f.sessions.iter().filter(|s| s.alive && s.central) {
+        if let Some(fork) = &s.background {
+            out.push(found("no-fundo", s, vec![("conversa", fork.clone())], None));
+        }
     }
     ask_rules(f, &mut out);
     out
@@ -681,6 +693,9 @@ fn detail(k: &Kept, now: i64) -> String {
     let fact = |name: &str| k.facts.get(name).map(String::as_str);
     match k.rule.as_str() {
         "na-central" => format!("na mão da central há {}", age(since)),
+        "no-fundo" => {
+            "a conversa está no fundo do Claude Code, e um SendMessage a ela fica retido".into()
+        }
         "parada" => format!(
             "parada há {} · dizia andando{}",
             age(since),
@@ -866,6 +881,52 @@ mod tests {
             vec![],
         );
         assert_eq!(rules(&f), []);
+    }
+
+    #[test]
+    fn no_fundo_while_the_central_s_conversation_runs_in_claude_code_s_background() {
+        // 01/12, 19:29: a slash command sent the central's conversation into Claude Code's
+        // background, and for two hours a SendMessage to "central" was held in a window no turn
+        // reads. The central is told, with the conversation that runs there: a later trip to the
+        // background is another one, told again.
+        const FORK: &str = "9e3c1a57-2f4b-4e8d-a6c0-1d3f5b7e9a24";
+        let central = |background: Option<&str>| Session {
+            central: true,
+            background: background.map(String::from),
+            ..session("c", None)
+        };
+        let f = facts(vec![central(Some(FORK))], vec![]);
+        assert_eq!(rules(&f), one("no-fundo", "c"));
+        let found = evaluate(&f);
+        assert_eq!(
+            found[0].facts.get("conversa").map(String::as_str),
+            Some(FORK)
+        );
+        // In its own window: nothing.
+        assert_eq!(rules(&facts(vec![central(None)], vec![])), []);
+        // Closed, the window is attached to nothing.
+        let closed = Session {
+            alive: false,
+            ..central(Some(FORK))
+        };
+        assert_eq!(rules(&facts(vec![closed], vec![])), []);
+        // Another line he may have sent there on purpose.
+        let line = Session {
+            background: Some(FORK.into()),
+            ..session("a", None)
+        };
+        assert_eq!(rules(&facts(vec![line], vec![])), []);
+    }
+
+    #[test]
+    fn the_notice_says_the_central_is_in_the_background_from_closed_fields() {
+        let items = [kept("no-fundo", "session:c", "central", None)];
+        assert_eq!(
+            notice_text(&items, NOW, OFFSET),
+            "Vigia · 1 exceção desde 04:30\n\
+             - central · a conversa está no fundo do Claude Code, e um SendMessage a ela fica retido\n\
+             Detalhes em argos_round."
+        );
     }
 
     #[test]

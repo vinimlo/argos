@@ -548,6 +548,27 @@ fn chiefs_at_start_open_three_at_a_time() {
 }
 
 #[test]
+fn chiefs_at_start_wait_for_the_awake_cap() {
+    // His decision of 03/12 (pending 56d3f725) let a single row a wake, a message, a reminder or
+    // a talk calls past the 20 awake; the chiefs the start opens keep the cap, as a "Retomar
+    // todas" does. With the cap at 1, the first chief opens and the second waits, though the
+    // three starting have room.
+    let d = TestDaemon::start(Opts {
+        company_json: Some(six_sectors()),
+        power_json: Some(format!(r#"{{"{PROFILE}": ["s1", "s2"]}}"#)),
+        waves_settle_ms: Some(300),
+        waves_awake_max: Some(1),
+        ..opts()
+    });
+    let mut c = d.client();
+    let first = c.next_sessions_within(Duration::from_secs(10), |s| !chiefs_open(s).is_empty());
+    assert_eq!(chiefs_open(&first), ["s1-chefe"]);
+    std::thread::sleep(Duration::from_millis(1_500));
+    let later = TestClient::current(&d.socket());
+    assert_eq!(chiefs_open(&later), ["s1-chefe"], "{later:?}");
+}
+
+#[test]
 fn a_chief_of_a_sector_turned_off_leaves_the_queue() {
     let d = TestDaemon::start(Opts {
         company_json: Some(six_sectors()),

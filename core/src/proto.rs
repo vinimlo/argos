@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::groups::Group;
 use crate::janus::{Activity, Host};
 use crate::pending::{Item, Seen};
 pub use crate::profile::ProfileView;
@@ -41,6 +42,10 @@ pub enum Request {
         /// of a company post, which makes it the post's occupant. Left out by every other client.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         nonce: String,
+        /// Born with no name, for Claude Code to title it from the first prompt (a group's "+"):
+        /// `name` is kept until the title comes. Left out when false.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        auto_title: bool,
     },
     Attach {
         key: String,
@@ -59,11 +64,24 @@ pub enum Request {
     Resume {
         key: String,
     },
-    ResumeAll,
+    /// The rows the restart this life began with closed (`Record::back`), into the queue of the
+    /// waves; with `older`, the id of the reply's `older_offer` it answers, the other closed rows
+    /// that reply counted too, only while argosd still has that offer and they are the same rows.
+    ResumeAll {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        older: Option<String>,
+    },
     /// A sleeping row (`sleep`) goes into the queue of the waves (`argos_wake`).
     Wake {
         key: String,
         /// The session that asks, speaking from inside itself (review of #145).
+        by: String,
+    },
+    /// A row waiting in the queue of the waves leaves it and stays closed on the rail
+    /// (`argos_unqueue`).
+    Unqueue {
+        key: String,
+        /// The session that asks, speaking from inside itself.
         by: String,
     },
     /// A message for a sleeping row of `by`'s profile, from the session `by`, kept until it is
@@ -79,10 +97,16 @@ pub enum Request {
         /// time typed, the row woken, or a new session opened in its folder (`argos_remind`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         due: Option<i64>,
+        /// A reminder of his (`argos_remind` with `dele`): besides the session's reminder, a
+        /// request of his with its time, in the sender's Pendências, which the Hoje shows.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        his: bool,
     },
     /// The same, for the sessions of one profile.
     ResumeProfile {
         profile: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        older: Option<String>,
     },
     Rename {
         key: String,
@@ -245,6 +269,34 @@ pub enum Request {
         #[serde(default)]
         nonce: String,
     },
+    /// The Hoje lens's block "É com você" for a profile (the default one without it): a
+    /// `Message::Today` to this client, then the reply. Only the window's, with this connection's
+    /// nonce, as `Asks`: it reads the times of his messages.
+    Today {
+        #[serde(default)]
+        profile: Option<String>,
+        #[serde(default)]
+        nonce: String,
+    },
+    /// He looked at the Hoje of a profile (the default one without it): argosd keeps the time in
+    /// `today.json`, the cut of what left his screen since. Only the window's.
+    TodaySeen {
+        #[serde(default)]
+        profile: Option<String>,
+        #[serde(default)]
+        nonce: String,
+        /// The time of the `today` he looked at (its `at`): what left after it is still news.
+        /// None, or a time ahead of argosd's clock, marks now.
+        #[serde(default)]
+        at: Option<i64>,
+    },
+    /// His undo, on the Hoje, of a request the rule took off (`Pending::keep`): it stays his until
+    /// it is asked again. Only the window's.
+    TodayKeep {
+        item: String,
+        #[serde(default)]
+        nonce: String,
+    },
     /// The last answers of a row that `argosd` keeps in memory, from its turns: for `argos_read`
     /// when the duck-os mirror is away (spec §4.6). Any client.
     Turns {
@@ -280,6 +332,9 @@ pub enum Request {
         key: Option<String>,
         #[serde(default)]
         his: bool,
+        /// The program's word, for the list (`argos_core::queue::Tag`); never the command.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
     },
     /// The job of a granted slot runs under `pid`: the slot is the job's from now on, given back
     /// when the pid is gone. Only the client the slot was granted to.
@@ -335,6 +390,34 @@ pub enum Request {
         /// An account folder that exists; none: a new one, `~/.claude-<id>`.
         #[serde(default)]
         conta: Option<String>,
+        #[serde(default)]
+        nonce: String,
+    },
+    /// "Novo grupo": a folder with a label in `profile`, whose sessions the rail shows together.
+    /// Only the window's, with this connection's nonce.
+    GroupCreate {
+        profile: String,
+        label: String,
+        folder: String,
+        /// The folders its sessions also work in, as a session's own; left out when there is none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        folders: Vec<String>,
+        #[serde(default)]
+        nonce: String,
+    },
+    /// "Editar grupo": its label and the folders beyond its own, which stays. The window only.
+    GroupEdit {
+        /// The group's id; `id` is the line's.
+        group: String,
+        label: String,
+        #[serde(default)]
+        folders: Vec<String>,
+        #[serde(default)]
+        nonce: String,
+    },
+    /// Takes a group away; its sessions stay. The window only.
+    GroupRemove {
+        group: String,
         #[serde(default)]
         nonce: String,
     },
@@ -550,9 +633,22 @@ pub enum Message {
         id: u64,
         error: Option<String>,
         key: Option<String>,
-        /// Messages removed with the row, only in a successful dismiss reply.
+        /// Messages that waited for the row and went back to their senders (or the central) as
+        /// it left, only in a successful dismiss reply.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mail_left: Option<usize>,
+        /// Who sent each message that waited for the row and that nobody on the rail could take
+        /// back as it left (no sender, no central), only in a successful dismiss reply and only
+        /// when there is one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mail_lost: Option<Vec<String>>,
+        /// The closed rows a "Retomar todas" left out, closed before the last restart, only in its
+        /// successful reply and only when there is one: they come only with `older`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        older_left: Option<usize>,
+        /// With `older_left`: the id a second Retomar todas sends in `older` to bring those rows.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        older_offer: Option<String>,
         /// Only in the reply to the `hello` of a connection whose peer is the window: that
         /// connection's own secret, which each of its column terminal requests carries. Absent
         /// from every other reply, which stays the line it always was.
@@ -565,6 +661,10 @@ pub enum Message {
         outside: Vec<OutsideView>,
         #[serde(default)]
         profiles: Vec<ProfileView>,
+        /// The groups of every profile (`groups`); left out when there is none, so the line is
+        /// the one a window from before reads.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        groups: Vec<Group>,
     },
     Screen {
         key: String,
@@ -630,6 +730,27 @@ pub enum Message {
         profile: String,
         volta: crate::asks::Volta,
     },
+    /// The block "É com você" of a profile (`argos_core::today::mine`), to the window that asked
+    /// (`today`).
+    Today {
+        profile: String,
+        mine: crate::today::Mine,
+        /// His last look at it, else his last message in the profile; none before either.
+        #[serde(default)]
+        since: Option<i64>,
+        /// What the rule took off his screen after `since`, newest first, with its proof.
+        #[serde(default)]
+        left: Vec<crate::today::Left>,
+        /// When argosd read what this message says: the window sends it back with his look.
+        #[serde(default)]
+        at: i64,
+        /// What happened after `since`, one line per front (`today::news`).
+        #[serde(default)]
+        news: Vec<crate::today::News>,
+        /// The fronts moving without him, and the count of the rest (`today::fronts`).
+        #[serde(default)]
+        fronts: crate::today::Fronts,
+    },
     /// What `raw` asked for, to the client that asked: the size the kept stretch starts at, and
     /// what came after, oldest first.
     Raw {
@@ -653,6 +774,9 @@ pub enum Message {
     /// what waits.
     Queue {
         classes: Vec<crate::queue::ClassView>,
+        /// The commands that ran with no argosd, since the one before this started.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bare: Option<crate::queue::Bare>,
     },
     /// The owned fronts, to the client that asked (`fronts`), oldest first.
     Fronts {
@@ -783,7 +907,9 @@ pub struct SessionView {
     /// argosd before the sleep.
     #[serde(default)]
     pub asleep: bool,
-    /// How many messages wait for it (`mail`); 0 from an argosd before them.
+    /// How many of the messages waiting for it it can get (`mail`): one left over from a
+    /// background conversation it left waits for the central, and is not counted; 0 from an
+    /// argosd before them.
     #[serde(default)]
     pub mail: u32,
     /// Closed, with an id no account of Claude Code wrote down: nothing to resume, and "Retomar
@@ -793,6 +919,14 @@ pub struct SessionView {
     /// In the pause that holds, frozen or closed by it (`pause`); none from an argosd before it.
     #[serde(default)]
     pub paused: Option<PausedAs>,
+    /// The id of the group its folder is in (`groups::Groups::of`); none outside every group and
+    /// from an argosd before the groups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// The words the rail shows in place of its name: the title Claude Code gave the conversation
+    /// of a row born with no name (`Record::title`). None for a row he named.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 /// A session's column terminal as the rail knows it: whether its shell is alive and whether it
@@ -856,6 +990,7 @@ mod tests {
                 prompt: Some("Revise o PR.".into()),
                 folders: vec![],
                 nonce: String::new(),
+                auto_title: false,
             },
             Request::Show { key: key() },
             Request::Attach {
@@ -873,7 +1008,7 @@ mod tests {
                 rows: 24,
             },
             Request::Resume { key: key() },
-            Request::ResumeAll,
+            Request::ResumeAll { older: None },
             Request::Rename {
                 key: key(),
                 name: "outro".into(),
@@ -992,6 +1127,19 @@ mod tests {
                 profile: None,
                 nonce: String::new(),
             },
+            Request::Today {
+                profile: Some("trabalho".into()),
+                nonce: "n".into(),
+            },
+            Request::TodaySeen {
+                profile: Some("trabalho".into()),
+                nonce: "n".into(),
+                at: Some(90),
+            },
+            Request::TodayKeep {
+                item: "0123456789abcdef".into(),
+                nonce: "n".into(),
+            },
             Request::Pages {
                 key: key(),
                 before: None,
@@ -1041,7 +1189,7 @@ mod tests {
             decode_client(r#"{"id":3,"op":"resume_all"}"#).unwrap(),
             ClientLine {
                 id: 3,
-                request: Request::ResumeAll
+                request: Request::ResumeAll { older: None }
             }
         );
         assert!(decode_client(r#"{"id":4,"op":"format_disk"}"#).is_err());
@@ -1106,6 +1254,8 @@ mod tests {
             mail: 0,
             empty: false,
             paused: None,
+            group: None,
+            title: None,
         };
         // With no input the field is there, null: a session without it is one from an argosd that
         // does not say, which nothing may type into.
@@ -1138,6 +1288,7 @@ mod tests {
                 account: None,
                 pending: None,
             }],
+            groups: vec![],
         });
         assert!(json.contains(r#""profile":"estudio""#), "{json}");
         assert!(
@@ -1154,12 +1305,62 @@ mod tests {
             error: None,
             key: Some("k".into()),
             mail_left: None,
+            mail_lost: None,
+            older_left: None,
+            older_offer: None,
             nonce: None,
         });
         assert_eq!(
             reply,
             "{\"kind\":\"reply\",\"id\":7,\"error\":null,\"key\":\"k\"}\n"
         );
+    }
+
+    #[test]
+    fn the_groups_travel_only_when_there_are_some() {
+        let line = decode_client(
+            r#"{"id":3,"op":"group_create","profile":"obra","label":"Vitrine","folder":"/w/g","nonce":"n"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            line.request,
+            Request::GroupCreate {
+                profile: "obra".into(),
+                label: "Vitrine".into(),
+                folder: "/w/g".into(),
+                folders: vec![],
+                nonce: "n".into(),
+            }
+        );
+        let none = encode(&Message::Sessions {
+            sessions: vec![],
+            outside: vec![],
+            profiles: vec![],
+            groups: vec![],
+        });
+        assert!(!none.contains("groups"), "{none}");
+        let some = encode(&Message::Sessions {
+            sessions: vec![],
+            outside: vec![],
+            profiles: vec![],
+            groups: vec![Group {
+                id: "g1".into(),
+                profile: "obra".into(),
+                label: "Vitrine".into(),
+                folder: "/w/g".into(),
+                folders: vec![],
+            }],
+        });
+        assert!(
+            some.contains(
+                r#""groups":[{"id":"g1","profile":"obra","label":"Vitrine","folder":"/w/g"}]"#
+            ),
+            "{some}"
+        );
+        // A line from before the groups reads with none.
+        let old: Message =
+            serde_json::from_str(r#"{"kind":"sessions","sessions":[],"outside":[]}"#).unwrap();
+        assert!(matches!(old, Message::Sessions { groups, .. } if groups.is_empty()));
     }
 
     #[test]
@@ -1174,6 +1375,7 @@ mod tests {
                 prompt: None,
                 folders: vec![],
                 nonce: String::new(),
+                auto_title: false,
             }
         );
         let id = "f2a9c4e7-1b3d-4f6e-9a8c-2d4b6f8e0a17";
@@ -1285,6 +1487,31 @@ mod tests {
     }
 
     #[test]
+    fn resume_all_asks_for_the_older_rows_only_by_saying_so() {
+        // A window or client of before sends no `older`, and gets the rows of the last restart.
+        let plain = decode_client(r#"{"id":1,"op":"resume_all"}"#).unwrap();
+        assert_eq!(plain.request, Request::ResumeAll { older: None });
+        let line = serde_json::to_value(&plain).unwrap();
+        assert_eq!(line, serde_json::json!({"id":1,"op":"resume_all"}));
+        let asked = decode_client(
+            r#"{"id":2,"op":"resume_profile","profile":"p","older":"1700000000000-3"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            asked.request,
+            Request::ResumeProfile {
+                profile: "p".into(),
+                older: Some("1700000000000-3".into())
+            }
+        );
+        // The reply says how many older rows stayed and the offer that brings them, and is the
+        // line it always was with none.
+        let line = serde_json::json!({"kind":"reply", "id":3, "error":null, "key":null, "older_left":31, "older_offer":"1700000000000-3"});
+        let reply: Message = serde_json::from_value(line.clone()).unwrap();
+        assert_eq!(serde_json::to_value(reply).unwrap(), line);
+    }
+
+    #[test]
     fn the_build_is_a_message_of_its_own() {
         // Sent to the window after the hello reply: a window from before skips a kind it does not
         // know, and the reply stays the line it always was.
@@ -1311,6 +1538,9 @@ mod tests {
             error: None,
             key: Some("k".into()),
             mail_left: None,
+            mail_lost: None,
+            older_left: None,
+            older_offer: None,
             nonce: None,
         };
         assert_eq!(
@@ -1322,6 +1552,9 @@ mod tests {
             error: Some("Não deu.".into()),
             key: None,
             mail_left: None,
+            mail_lost: None,
+            older_left: None,
+            older_offer: None,
             nonce: None,
         };
         assert_eq!(
@@ -1340,6 +1573,9 @@ mod tests {
             error: None,
             key: None,
             mail_left: None,
+            mail_lost: None,
+            older_left: None,
+            older_offer: None,
             nonce: Some("9c1e4a7b-0d2f-4e6a-8b3c-5d7e9f1a2b4c".into()),
         };
         let line = encode(&hello);
@@ -1553,6 +1789,8 @@ mod tests {
                 order: 0,
                 profile: None,
                 session_name: None,
+                kept_at: None,
+                due: None,
             }],
             elsewhere: vec![],
             cleared: vec![],
@@ -1615,6 +1853,114 @@ mod tests {
             "{line}"
         );
         assert_eq!(serde_json::from_str::<Message>(&line).unwrap(), message);
+    }
+
+    #[test]
+    fn today_is_op_today_and_its_message_reads_back() {
+        let line = r#"{"id":5,"op":"today","profile":"trabalho","nonce":"n"}"#;
+        assert_eq!(
+            decode_client(line).unwrap().request,
+            Request::Today {
+                profile: Some("trabalho".into()),
+                nonce: "n".into(),
+            }
+        );
+        assert_eq!(
+            decode_client(r#"{"id":5,"op":"today"}"#).unwrap().request,
+            Request::Today {
+                profile: None,
+                nonce: String::new(),
+            }
+        );
+        let message = Message::Today {
+            profile: "trabalho".into(),
+            mine: crate::today::Mine {
+                untimed: vec![crate::today::Group {
+                    front: "a vitrine".into(),
+                    who: crate::today::Who::Central {
+                        name: "vitrine".into(),
+                    },
+                    hour: None,
+                    since: 100,
+                    entries: Vec::new(),
+                    expired: None,
+                }],
+                ..Default::default()
+            },
+            since: Some(90),
+            left: Vec::new(),
+            at: 95,
+            news: vec![crate::today::News {
+                front: "a vitrine".into(),
+                text: "Subiu a vitrine.".into(),
+                at: 95,
+                by: crate::today::NewsBy::Board {
+                    sector: "loja".into(),
+                },
+            }],
+            fronts: crate::today::Fronts {
+                moving: vec![crate::today::FrontLine {
+                    sector_id: "loja".into(),
+                    id: "vitrine".into(),
+                    sector: "A loja".into(),
+                    front: "A vitrine".into(),
+                    short: "fotos no ar → o ok dele".into(),
+                    key: None,
+                }],
+                stopped: 2,
+                closed: 1,
+            },
+        };
+        let line = encode(&message);
+        assert!(
+            line.starts_with(r#"{"kind":"today","profile":"trabalho""#),
+            "{line}"
+        );
+        assert!(
+            line.contains(r#""who":{"kind":"central","name":"vitrine"}"#),
+            "{line}"
+        );
+        assert_eq!(serde_json::from_str::<Message>(&line).unwrap(), message);
+    }
+
+    #[test]
+    fn his_look_and_his_keep_are_ops_of_the_hoje() {
+        assert_eq!(
+            decode_client(r#"{"id":6,"op":"today_seen","profile":"trabalho","nonce":"n"}"#)
+                .unwrap()
+                .request,
+            Request::TodaySeen {
+                profile: Some("trabalho".into()),
+                nonce: "n".into(),
+                at: None,
+            }
+        );
+        assert_eq!(
+            decode_client(r#"{"id":7,"op":"today_keep","item":"0123456789abcdef","nonce":"n"}"#)
+                .unwrap()
+                .request,
+            Request::TodayKeep {
+                item: "0123456789abcdef".into(),
+                nonce: "n".into(),
+            }
+        );
+        // A window of before the look reads a message without it.
+        let old = r#"{"kind":"today","profile":"p","mine":{"timed":[],"untimed":[],"tally":{"open":0,"waiting":0,"answered":0,"replaced":0,"repeated":0,"nobody":0}}}"#;
+        match serde_json::from_str::<Message>(old).unwrap() {
+            Message::Today {
+                since,
+                left,
+                news,
+                fronts,
+                ..
+            } => assert!(
+                since.is_none()
+                    && left.is_empty()
+                    && news.is_empty()
+                    && fronts == crate::today::Fronts::default()
+            ),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

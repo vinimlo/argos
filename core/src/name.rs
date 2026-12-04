@@ -102,9 +102,53 @@ pub fn suggest_name(cwd: &str, home: &str) -> String {
     out
 }
 
+/// The name a title gives (`title::label_from_title`): lowercase, without accents, anything
+/// outside `[a-z0-9]` as one hyphen, no hyphen at the ends, cut to 40 on a hyphen, as the window's
+/// `titleSuggestion`. None when nothing of it is usable.
+pub fn name_from_label(label: &str) -> Option<String> {
+    let mut out = String::new();
+    for c in label.chars().flat_map(char::to_lowercase).map(unaccent) {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            out.push(c);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let mut out = out.trim_end_matches('-').to_string();
+    if out.len() > NAME_MAX {
+        let cut = &out[..=NAME_MAX];
+        let at = cut.rfind('-').filter(|&at| at > 0).unwrap_or(NAME_MAX);
+        out = out[..at].trim_end_matches('-').to_string();
+    }
+    (!out.is_empty() && out != RESERVED).then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_title_gives_a_name() {
+        assert_eq!(
+            name_from_label("Login no Safari com sessão expirada").as_deref(),
+            Some("login-no-safari-com-sessao-expirada")
+        );
+        assert_eq!(
+            name_from_label("  Revisar PR #70!  ").as_deref(),
+            Some("revisar-pr-70")
+        );
+        assert_eq!(
+            name_from_label("Ação: preço 🚀").as_deref(),
+            Some("acao-preco")
+        );
+        assert_eq!(name_from_label("🚀"), None);
+        assert_eq!(name_from_label("Central"), None);
+        let long =
+            name_from_label("Corrigir a integração do pagamento com o cartão de crédito").unwrap();
+        assert!(long.len() <= NAME_MAX && !long.ends_with('-'), "{long}");
+        assert_eq!(long, "corrigir-a-integracao-do-pagamento-com-o");
+        assert!(validate_name(&long).is_ok());
+    }
 
     #[test]
     fn validate_name_accepts_the_rule() {

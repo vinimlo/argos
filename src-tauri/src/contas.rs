@@ -1,9 +1,10 @@
-//! The accounts proxy on Windows. At logon the
-//! installer's Run key runs the window's `--contas`, which opens no window: when this account has
-//! its queue (`<argos home>\contas\politica.json`, in the perfis' format) and nothing answers on the
-//! proxy's port yet, it starts the copy of the perfis' proxy (`proxy\conta_proxy.py`) with the
-//! embedded Python beside the window, detached. The proxy reads each account's token from its
-//! folder: no secret goes on its line or in the environment given here.
+//! The accounts proxy on Windows, for a setup that puts it beside the window: the installer
+//! carries no proxy and writes no Run key for it. The window's `--contas` opens no window: when
+//! this account has its queue (`<argos home>\contas\politica.json`, in the perfis' format) and
+//! nothing answers on the proxy's port yet, it starts the copy of the perfis' proxy
+//! (`proxy\conta_proxy.py`) with the embedded Python beside the window, detached. The proxy reads
+//! each account's token from its folder: no secret goes on its line or in the environment given
+//! here.
 
 use std::path::{Path, PathBuf};
 

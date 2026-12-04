@@ -63,6 +63,46 @@ fn top_of_box(rows: &[String]) -> Option<usize> {
     (bottom > top + 1 && rows[top + 1].starts_with(MARK) && footer <= FOOTER_MAX).then_some(top)
 }
 
+/// What only Claude Code's agent view draws in its box and under it (2.1.334): the box's
+/// suggestion and the hint of the list. `claude attach` goes back to that view with a ←, and the
+/// window of a row attached to a conversation in the background may show it.
+const AGENT_VIEW: [&str; 2] = ["describe a task for a new session", "space to reply"];
+
+/// The session's name in the top rule of the box at the end of the screen `rows`
+/// (`──── name ─`), as Claude Code draws a named conversation's: what tells a conversation
+/// attached in the background from the agent view, whose box has the same frame and mark but no
+/// name. None with no box at the end, or a rule of dashes alone.
+pub fn box_name(rows: &[String]) -> Option<String> {
+    let top = top_of_box(rows)?;
+    let name = rows[top].trim().trim_matches('─').trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// Whether the box's label `name` (`box_name`) names the row `row`: its name, or its name with
+/// the " (n)" Claude Code adds to a background session whose name was taken (the central's was
+/// "central (4)" on 01/12). Anything else is another session's box, or a view that put a word in
+/// its rule.
+pub fn names_row(name: &str, row: &str) -> bool {
+    if name == row {
+        return true;
+    }
+    name.strip_prefix(row)
+        .and_then(|rest| rest.strip_prefix(" ("))
+        .and_then(|rest| rest.strip_suffix(')'))
+        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Whether the screen `rows` ends with Claude Code's agent view instead of a conversation. Its
+/// box has a conversation's frame and mark, but a prompt and Enter there start a new background
+/// session: argos types nothing into it (01/12, a letter typed there went to the wrong session).
+pub fn agent_view(rows: &[String]) -> bool {
+    top_of_box(rows).is_some_and(|top| {
+        rows[top..]
+            .iter()
+            .any(|row| AGENT_VIEW.iter().any(|mark| row.contains(mark)))
+    })
+}
+
 /// Whether the screen `rows` shows Claude Code at work with its input box: the box is the last
 /// thing on it, and the spinner is at most `SPINNER_ABOVE` rows over it.
 pub fn working(rows: &[String]) -> bool {
@@ -172,6 +212,77 @@ mod tests {
     }
 
     const RULE: &str = "──────────────────────────────────────────";
+
+    /// Claude Code's agent view as `claude attach` draws it after a ← (2.1.334, read live on a
+    /// throwaway background session on 01/12): the list of sessions, then a box that looks like a
+    /// conversation's, whose Enter starts a new background session.
+    fn agent_view_screen(footer: &str) -> Vec<String> {
+        rows(&format!(
+            "   Revisar o painel                        stopped                        2h\n\
+             \x20  alguma-sessao                          Open in a terminal              9m\n\n\
+             {RULE}\n❯ describe a task for a new session\n{RULE}\n  {footer}"
+        ))
+    }
+
+    #[test]
+    fn the_agent_view_is_told_apart_from_a_conversation() {
+        // 01/12: a letter typed there became the prompt of a new background session, in the
+        // wrong conversation. Its box has the same frame and mark as a conversation's.
+        let hint = "enter to return · space to reply · hold space to speak · ctrl+x to remove";
+        assert!(agent_view(&agent_view_screen(hint)));
+        // With a session chosen in the list, the hint says "open"; the box says what it is.
+        assert!(agent_view(&agent_view_screen(
+            "enter to open · space to reply · ctrl+x to remove"
+        )));
+        assert!(agent_view(&agent_view_screen("")));
+        // A conversation attached in the background: the session's name in the top rule.
+        let conversation = rows(&format!(
+            "⏺ PRONTO\n\n──────────────── prova ─\n❯ \n{RULE}\n  pasta · main · 81k/600k\n  \
+             ⏵⏵ auto mode on (shift+tab to cycle) · ← 9 agents"
+        ));
+        assert!(!agent_view(&conversation));
+        assert!(!agent_view(&rows("")));
+    }
+
+    #[test]
+    fn a_box_names_the_row_by_its_name_or_the_number_claude_code_adds() {
+        // A conversation sent into the background is named after the row, with " (n)" when the
+        // name was taken (the central's was "central (4)" on 01/12). Any other label is another
+        // session's box, or a view that put a word in its rule.
+        assert!(names_row("central", "central"));
+        assert!(names_row("central (4)", "central"));
+        assert!(names_row("central (12)", "central"));
+        assert!(!names_row("central (x)", "central"));
+        assert!(!names_row("central ()", "central"));
+        assert!(!names_row("central-2", "central"));
+        assert!(!names_row("outra-sessao", "central"));
+        assert!(!names_row("agents", "central"));
+        assert!(!names_row("", "central"));
+    }
+
+    #[test]
+    fn only_a_conversation_names_its_box() {
+        // A conversation attached in the background has the session's name in its box's top
+        // rule; the agent view's box has none, whatever its words: a later Claude Code that words
+        // it otherwise is still no conversation, and nothing is typed into it.
+        let conversation = rows(&format!(
+            "⏺ PRONTO\n\n──────────────── central (4) ─\n❯ \n{RULE}\n  pasta · main"
+        ));
+        assert_eq!(box_name(&conversation).as_deref(), Some("central (4)"));
+        let hint = "enter to return · space to reply · ctrl+x to remove";
+        assert_eq!(box_name(&agent_view_screen(hint)), None);
+        let reworded = rows(&format!(
+            "   alguma-sessao   stopped   2h\n\n{RULE}\n❯ start something new\n{RULE}\n  \
+             press enter to go back"
+        ));
+        assert!(!agent_view(&reworded));
+        assert_eq!(box_name(&reworded), None);
+        // No box at the end: no name either.
+        assert_eq!(
+            box_name(&rows("──────────────── central ─\nsaída de um comando")),
+            None
+        );
+    }
 
     #[test]
     fn the_spinner_over_the_box_with_its_footer_is_work() {

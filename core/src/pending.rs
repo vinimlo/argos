@@ -173,6 +173,14 @@ pub struct Item {
     /// window names it so once the row has left the rail. None for one kept before the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_name: Option<String>,
+    /// When he put it back on the Hoje after the rule took it off (`keep`): it stays his until it
+    /// is asked again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_at: Option<i64>,
+    /// His reminder's time (`argos_remind` with `dele`), in Unix seconds: the Hoje shows it by
+    /// this hour on its day only, and a proof counts only after it. None for every other request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<i64>,
 }
 
 /// A request that repeats an open one, kept under it.
@@ -277,16 +285,28 @@ const CLIENTS_ROOT: &str = "/";
 /// The client a folder is of: the part right after `CLIENTS`, the folder of them all a client of
 /// its own, or none outside them (the duck-os's `client_of`).
 pub fn client_of(folder: &str) -> Option<&str> {
-    let at = folder
+    use std::path::is_separator;
+    // Where `\` separates too (Windows), the folder is read with each separator as `/`: one byte
+    // for one, so a place in it is the same place in `folder`. On Unix only `/` separates, and the
+    // folder is read as written.
+    let read: std::borrow::Cow<str> = if folder.chars().any(|c| c != '/' && is_separator(c)) {
+        folder
+            .chars()
+            .map(|c| if is_separator(c) { '/' } else { c })
+            .collect::<String>()
+            .into()
+    } else {
+        folder.into()
+    };
+    let at = read
         .find(CLIENTS)
         .map(|at| at + CLIENTS.len())
         .or_else(|| {
             // The folder that holds them all, written without its last slash.
-            folder
-                .ends_with(&CLIENTS[..CLIENTS.len() - 1])
-                .then_some(folder.len())
+            read.ends_with(&CLIENTS[..CLIENTS.len() - 1])
+                .then_some(read.len())
         })?;
-    let name = folder[at..].split('/').next().unwrap_or("");
+    let name = folder[at..].split(is_separator).next().unwrap_or("");
     Some(if name.is_empty() { CLIENTS_ROOT } else { name })
 }
 
@@ -397,6 +417,8 @@ fn standing(again: Repeat, first_kind: Kind) -> Item {
         order: again.order,
         profile: again.profile,
         session_name: again.session_name,
+        kept_at: None,
+        due: None,
     }
 }
 
@@ -537,6 +559,9 @@ impl Line<'_> {
         }
     }
 }
+
+/// His reminder with no words.
+pub const EMPTY_REMINDER: &str = "O lembrete está vazio.";
 
 /// Every request kept, in the order seen; the taken off ones stay, so the same text seen again
 /// is never news.
@@ -741,6 +766,8 @@ impl Pending {
             order: 0,
             profile: seen.profile,
             session_name: seen.name,
+            kept_at: None,
+            due: None,
         });
         Change::New(id)
     }
@@ -966,6 +993,8 @@ impl Pending {
                 order: asked.order,
                 profile: near.profile.clone(),
                 session_name: near.name.clone(),
+                kept_at: None,
+                due: None,
             });
             changes.push(Change::New(id));
         }
@@ -1079,6 +1108,55 @@ impl Pending {
         rows
     }
 
+    /// His reminder (`argos_remind` with `dele`), asked by row `key` in `conversation`: a request
+    /// of his with its time (`Item::due`), kept like any other. The same reminder again is the same
+    /// request: its id comes from the conversation, the time and the text.
+    pub fn remind_his(
+        &mut self,
+        key: &str,
+        conversation: &str,
+        text: &str,
+        due: i64,
+        now: i64,
+        near: &Near,
+    ) -> Result<String, String> {
+        let title = text.trim().lines().next().unwrap_or_default().trim();
+        if title.is_empty() {
+            return Err(EMPTY_REMINDER.into());
+        }
+        let id = arrival_id(conversation, &format!("{due}\0{text}"), 0);
+        if self.items.iter().any(|i| i.id == id) {
+            return Ok(id);
+        }
+        self.items.push(Item {
+            id: id.clone(),
+            key: key.to_string(),
+            conversation: Some(conversation.to_string()),
+            kind: Kind::Task,
+            title: title.to_string(),
+            body: String::new(),
+            commands: Vec::new(),
+            state: State::Open,
+            seen_at: now,
+            removed_at: None,
+            note: None,
+            checked_at: None,
+            checked_by: None,
+            cleared_at: None,
+            left_from: None,
+            arrivals: vec![id.clone()],
+            recommendation: None,
+            answer: None,
+            repeats: Vec::new(),
+            order: 0,
+            profile: near.profile.clone(),
+            session_name: near.name.clone(),
+            kept_at: None,
+            due: Some(due),
+        });
+        Ok(id)
+    }
+
     /// He took it off. A repeat that stands as its own line, in a profile its first is not of
     /// (`view_in`), leaves its group and is taken off alone.
     pub fn remove(&mut self, id: &str, now: i64) -> Result<(), String> {
@@ -1088,6 +1166,13 @@ impl Pending {
         let item = self.open_mut(id)?;
         item.state = State::Removed;
         item.removed_at = Some(now);
+        Ok(())
+    }
+
+    /// He put an open request back on the Hoje after its rule took it off (`today::exit_of`): it
+    /// stays his until it is asked again.
+    pub fn keep(&mut self, id: &str, now: i64) -> Result<(), String> {
+        self.open_mut(id)?.kept_at = Some(now);
         Ok(())
     }
 
@@ -1600,6 +1685,25 @@ mod tests {
             answer_of(&p.items[0]).unwrap().head,
             "Sobre a decisão: Trocar?\nMinha resposta: "
         );
+    }
+
+    #[test]
+    fn his_keep_marks_an_open_request_and_nothing_else() {
+        let mut p = Pending::default();
+        let id = p.arrive(
+            "k1",
+            "c-inventada",
+            "> **Para você:** Regar a horta.\n",
+            100,
+        )[0]
+        .id();
+        p.keep(&id, 250).unwrap();
+        assert_eq!(p.open(&id).unwrap().kept_at, Some(250));
+        let back = Pending::from_json(&p.to_json()).unwrap();
+        assert_eq!(back.open(&id).unwrap().kept_at, Some(250));
+        assert_eq!(p.keep("ffffffffffffffff", 260), Err(UNKNOWN.into()));
+        p.remove(&id, 270).unwrap();
+        assert_eq!(p.keep(&id, 280), Err(UNKNOWN.into()));
     }
 
     #[test]
@@ -3841,5 +3945,108 @@ mod tests {
         .unwrap();
         assert!(p.items[0].arrivals.is_empty());
         assert!(p.turned.is_empty());
+    }
+
+    #[test]
+    fn his_reminder_is_a_request_of_its_row_with_its_hour() {
+        let mut p = Pending::default();
+        let near = Near::alone("k1");
+        let id = p
+            .remind_his(
+                "k1",
+                "c1",
+                "Testar o app no notebook às 22:00",
+                5_000,
+                100,
+                &near,
+            )
+            .unwrap();
+        let i = p.open(&id).unwrap();
+        assert_eq!(
+            (
+                i.kind,
+                i.title.as_str(),
+                i.due,
+                i.state,
+                i.key.as_str(),
+                i.seen_at
+            ),
+            (
+                Kind::Task,
+                "Testar o app no notebook às 22:00",
+                Some(5_000),
+                State::Open,
+                "k1",
+                100
+            )
+        );
+        assert_eq!(i.conversation.as_deref(), Some("c1"));
+        // Asked again, it is the same request.
+        let again = p
+            .remind_his(
+                "k1",
+                "c1",
+                "Testar o app no notebook às 22:00",
+                5_000,
+                200,
+                &near,
+            )
+            .unwrap();
+        assert_eq!((again, p.items.len()), (id.clone(), 1));
+        assert!(p.remind_his("k1", "c1", "  ", 5_000, 200, &near).is_err());
+        let back = Pending::from_json(&p.to_json()).unwrap();
+        assert_eq!(back.open(&id).unwrap().due, Some(5_000));
+    }
+
+    #[test]
+    fn a_request_kept_before_the_reminders_reads_and_writes_as_before() {
+        // A file as the list wrote it before reminders had a time: pretty, with its nulls.
+        let old = r#"{
+  "items": [
+    {
+      "id": "0123456789abcdef",
+      "key": "k1",
+      "conversation": "c1",
+      "kind": "task",
+      "title": "Regar a horta",
+      "body": "",
+      "commands": [],
+      "state": "open",
+      "seen_at": 150,
+      "removed_at": null,
+      "note": null,
+      "arrivals": [
+        "0123456789abcdef"
+      ],
+      "order": 0
+    },
+    {
+      "id": "fedcba9876543210",
+      "key": "k2",
+      "conversation": "c2",
+      "kind": "decision",
+      "title": "Trocar a lona agora?",
+      "body": "",
+      "commands": [],
+      "state": "cleared",
+      "seen_at": 160,
+      "removed_at": 170,
+      "note": "a lona chegou",
+      "checked_at": 170,
+      "checked_by": "oficina",
+      "arrivals": [
+        "fedcba9876543210"
+      ],
+      "recommendation": "Agora.",
+      "order": 1
+    }
+  ],
+  "turned": [
+    "c1"
+  ]
+}"#;
+        let p = Pending::from_json(old).unwrap();
+        assert!(p.items.iter().all(|i| i.due.is_none()));
+        assert_eq!(p.to_json(), old);
     }
 }

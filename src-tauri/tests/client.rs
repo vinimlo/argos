@@ -95,6 +95,9 @@ impl Peer {
             error: error.map(str::to_string),
             key: None,
             mail_left: None,
+            mail_lost: None,
+            older_left: None,
+            older_offer: None,
             nonce: nonce.map(str::to_string),
         });
     }
@@ -157,6 +160,9 @@ fn client_matches_replies_by_id() {
                 error: None,
                 key: Some(key),
                 mail_left: None,
+                mail_lost: None,
+                older_left: None,
+                older_offer: None,
                 nonce: None,
             });
         }
@@ -202,6 +208,7 @@ fn client_delivers_events_in_order() {
             sessions: vec![],
             outside: vec![],
             profiles: vec![],
+            groups: vec![],
         },
         output("YQ=="),
         output("Yg=="),
@@ -216,6 +223,9 @@ fn client_delivers_events_in_order() {
             error: None,
             key: None,
             mail_left: None,
+            mail_lost: None,
+            older_left: None,
+            older_offer: None,
             nonce: None,
         });
         peer.say(&wire[1]);
@@ -231,6 +241,45 @@ fn client_delivers_events_in_order() {
         events.recv_timeout(TIMEOUT).is_err(),
         "the events end with the connection"
     );
+}
+
+#[test]
+fn a_queue_list_with_a_class_or_a_reason_of_a_newer_argosd_reaches_the_page_whole() {
+    // The window drops a line that does not read as a `Message`: a class or a reason it does not
+    // know yet must not lose the whole list, and the page gets it as "other", which it leaves out.
+    let dir = tempfile::tempdir().unwrap();
+    let sock = sock_in(&dir);
+    let listener = UnixListener::bind(&sock).unwrap();
+    let server = thread::spawn(move || {
+        let mut peer = Peer::accept(&listener);
+        peer.writer
+            .write_all(
+                concat!(
+                    r#"{"kind":"queue","classes":["#,
+                    r#"{"class":"lemnos","slots":4,"held":[],"waiting":[],"why":"remota"},"#,
+                    r#"{"class":"fundo","slots":1,"held":[],"waiting":[]}]}"#,
+                    "\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        peer
+    });
+    let (_client, events) = Client::connect(&sock).unwrap();
+    let message = events
+        .recv_timeout(TIMEOUT)
+        .expect("the queue list reaches the window");
+    let Message::Queue { classes, bare } = &message else {
+        panic!("not the queue: {message:?}");
+    };
+    assert_eq!(classes.len(), 2);
+    assert_eq!(bare, &None);
+    let page = serde_json::to_value(&message).expect("messages serialize");
+    assert_eq!(page["classes"][0]["class"], "other");
+    assert_eq!(page["classes"][0]["why"], "other");
+    assert_eq!(page["classes"][0]["slots"], 4);
+    assert_eq!(page["classes"][1]["class"], "fundo");
+    drop(server.join().unwrap());
 }
 
 #[test]
@@ -308,7 +357,7 @@ fn a_request_fails_at_once_when_the_connection_ends() {
     });
     let (client, _events) = Client::connect(&sock).unwrap();
     let started = Instant::now();
-    let reply = client.request(Request::ResumeAll);
+    let reply = client.request(Request::ResumeAll { older: None });
     assert_eq!(
         reply.err().as_deref(),
         Some("O processo de fundo fechou a conexão.")
@@ -319,7 +368,7 @@ fn a_request_fails_at_once_when_the_connection_ends() {
         started.elapsed()
     );
     server.join().unwrap();
-    assert!(client.request(Request::ResumeAll).is_err());
+    assert!(client.request(Request::ResumeAll { older: None }).is_err());
 }
 
 #[test]
@@ -368,6 +417,9 @@ fn the_column_terminal_requests_carry_the_nonce_of_the_hello_and_nothing_hands_i
                     error: None,
                     key: Some("k".into()),
                     mail_left: None,
+                    mail_lost: None,
+                    older_left: None,
+                    older_offer: None,
                     nonce,
                 });
             }
@@ -447,6 +499,9 @@ fn with_no_nonce_from_the_hello_the_column_terminal_hears_argosd_s_refusal() {
             error: Some(NOT_THE_WINDOW.into()),
             key: None,
             mail_left: None,
+            mail_lost: None,
+            older_left: None,
+            older_offer: None,
             nonce: None,
         });
         (peer, line.request)
@@ -486,6 +541,9 @@ fn after_a_reconnect_the_column_terminal_requests_carry_the_new_connection_s_non
         error: None,
         key: Some("k".into()),
         mail_left: None,
+        mail_lost: None,
+        older_left: None,
+        older_offer: None,
         nonce: None,
     };
     let dir = tempfile::tempdir().unwrap();
@@ -539,6 +597,7 @@ fn supervisor_reconnects_after_server_restart() {
             sessions: vec![],
             outside: vec![],
             profiles: vec![],
+            groups: vec![],
         });
         hung_up.recv().unwrap();
         drop(peer);
@@ -718,6 +777,7 @@ fn the_window_speaks_to_the_real_daemon() {
             prompt: None,
             folders: vec![],
             nonce: String::new(),
+            auto_title: false,
         })
         .unwrap();
     let Message::Reply { error, key, .. } = reply else {
@@ -733,7 +793,7 @@ fn the_window_speaks_to_the_real_daemon() {
             rows: 24,
         })
         .unwrap();
-    assert!(client.request(Request::ResumeAll).is_ok());
+    assert!(client.request(Request::ResumeAll { older: None }).is_ok());
     assert_eq!(kicks.load(Ordering::SeqCst), 0);
     drop(supervisor);
     drop(daemon);

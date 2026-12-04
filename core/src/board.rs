@@ -86,6 +86,10 @@ pub struct Front {
     pub moved: Vec<String>,
     #[serde(rename = "proximo", default)]
     pub next: String,
+    /// Where it is and what comes, in one short line for the Hoje (`SHORT_MAX`): the chief writes
+    /// it; without it, the Hoje cuts `proximo`.
+    #[serde(rename = "curto", default, skip_serializing_if = "String::is_empty")]
+    pub short: String,
     #[serde(rename = "dele", default)]
     pub his: Vec<His>,
     #[serde(rename = "sessoes", default)]
@@ -101,6 +105,14 @@ pub struct Sheet {
     pub at: i64,
     pub by: String,
     pub fronts: Vec<Front>,
+    /// When each front's last `andou` changed, by front id: argosd's stamp (`moved_at`), never the
+    /// chief's. A board written before the stamp has none.
+    #[serde(
+        rename = "andou_em",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub moved_at: BTreeMap<String, i64>,
 }
 
 /// The whole board, by profile and then by sector.
@@ -128,10 +140,32 @@ impl Board {
     }
 }
 
+/// When each front's last `andou` changed, for the sheet that replaces `before`: a front whose last
+/// `andou` is the one `before` held keeps its time (the old sheet's own when it had no stamp); a new
+/// front, or one whose last `andou` is new, moved `now`. A front with no `andou` has no time.
+pub fn moved_at(before: Option<&Sheet>, fronts: &[Front], now: i64) -> BTreeMap<String, i64> {
+    fronts
+        .iter()
+        .filter_map(|f| {
+            let last = f.moved.last()?;
+            let kept = before.and_then(|b| {
+                b.fronts
+                    .iter()
+                    .find(|p| p.id == f.id && p.moved.last() == Some(last))
+                    .map(|p| b.moved_at.get(&p.id).copied().unwrap_or(b.at))
+            });
+            Some((f.id.clone(), kept.unwrap_or(now)))
+        })
+        .collect()
+}
+
 /// The fields a front may have, as the chief writes them.
 const FRONT_FIELDS: &[&str] = &[
-    "id", "titulo", "onde", "andou", "proximo", "dele", "sessoes", "numeros",
+    "id", "titulo", "onde", "andou", "proximo", "curto", "dele", "sessoes", "numeros",
 ];
+
+/// The longest `curto`: one line of the Hoje's narrow column.
+pub const SHORT_MAX: usize = 70;
 
 /// The fronts in `value`, each checked against the limits; the first refusal is a sentence that
 /// names the front and the field.
@@ -240,6 +274,7 @@ fn check(f: &Front) -> Result<(), String> {
         sentence(id, "andou", m, 1, SENTENCE_MAX)?;
     }
     sentence(id, "proximo", &f.next, 0, SENTENCE_MAX)?;
+    sentence(id, "curto", &f.short, 0, SHORT_MAX)?;
     if f.his.len() > HIS_MAX {
         return Err(format!(
             "O campo dele da frente {id} leva até {HIS_MAX} itens."
@@ -555,6 +590,23 @@ mod tests {
     }
 
     #[test]
+    fn a_short_line_for_the_hoje_is_kept_and_held_to_one_line_of_seventy() {
+        let f = &parse(&with("curto", json!("fotos no ar → o ok dele"))).unwrap()[0];
+        assert_eq!(f.short, "fotos no ar → o ok dele");
+        assert_eq!(parse(&json!([full()])).unwrap()[0].short, "");
+        let long = "x".repeat(SHORT_MAX + 1);
+        assert_eq!(
+            parse(&with("curto", json!(long))).unwrap_err(),
+            "O campo curto da frente vitrine passa de 70 caracteres."
+        );
+        assert!(
+            parse(&with("curto", json!("uma\nduas")))
+                .unwrap_err()
+                .contains("quebra de linha")
+        );
+    }
+
+    #[test]
     fn a_missing_title_is_refused() {
         let r = parse(&json!([{"id": "x", "onde": "Parada."}]));
         assert!(r.unwrap_err().starts_with("A frente x não lê:"));
@@ -693,6 +745,7 @@ mod tests {
                 at: 100,
                 by: "loja-chefe".into(),
                 fronts: parse(&json!([full()])).unwrap(),
+                moved_at: BTreeMap::new(),
             },
         );
         assert_eq!(Board::from_json(&b.to_json()), Ok(b));
@@ -704,6 +757,7 @@ mod tests {
             at,
             by: "loja-chefe".into(),
             fronts: parse(&fronts).unwrap(),
+            moved_at: BTreeMap::new(),
         }
     }
 
@@ -1033,6 +1087,7 @@ mod edges {
             at,
             by: "x".into(),
             fronts: vec![],
+            moved_at: BTreeMap::new(),
         };
         let mut b = Board::default();
         b.set("p", "loja", sheet(1));
@@ -1056,6 +1111,7 @@ mod edges {
             at,
             by: "loja-chefe".into(),
             fronts: parse(&fronts).unwrap(),
+            moved_at: BTreeMap::new(),
         }
     }
 
@@ -1237,6 +1293,7 @@ mod wire {
                 at: now - 7200,
                 by: "loja-chefe".into(),
                 fronts: loja,
+                moved_at: BTreeMap::new(),
             },
         );
         board.set(
@@ -1246,6 +1303,7 @@ mod wire {
                 at: now - 1200,
                 by: "central".into(),
                 fronts: horta,
+                moved_at: BTreeMap::new(),
             },
         );
         let line = |word: &str, wait: Option<&str>, ago: i64| Line {
@@ -1293,5 +1351,39 @@ mod wire {
             "the wire:\n{}",
             serde_json::to_string_pretty(&sent).unwrap()
         );
+    }
+
+    #[test]
+    fn a_rewrite_keeps_the_time_of_each_andou_that_did_not_change() {
+        let f = |id: &str, moved: &[&str]| json!({"id": id, "titulo": id, "onde": "andando", "andou": moved});
+        let before = Sheet {
+            at: 100,
+            by: "loja-chefe".into(),
+            fronts: parse(&json!([f("a", &["um."]), f("b", &["dois."]), f("c", &[])])).unwrap(),
+            moved_at: BTreeMap::from([("a".to_string(), 60), ("b".to_string(), 90)]),
+        };
+        // "a" keeps its last andou (one more before it), "b" has a new one, "c" has none, "d" is new.
+        let fronts = parse(&json!([
+            f("a", &["zero.", "um."]),
+            f("b", &["três."]),
+            f("c", &[]),
+            f("d", &["quatro."])
+        ]))
+        .unwrap();
+        let want = |a: i64| {
+            BTreeMap::from([
+                ("a".to_string(), a),
+                ("b".to_string(), 300),
+                ("d".to_string(), 300),
+            ])
+        };
+        assert_eq!(moved_at(Some(&before), &fronts, 300), want(60));
+        // A sheet written before the stamp: what did not change keeps that sheet's own time.
+        let bare = Sheet {
+            moved_at: BTreeMap::new(),
+            ..before.clone()
+        };
+        assert_eq!(moved_at(Some(&bare), &fronts, 300), want(100));
+        assert_eq!(moved_at(None, &fronts, 300), want(300));
     }
 }

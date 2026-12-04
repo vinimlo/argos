@@ -98,7 +98,14 @@
 	// A copy each time, as the shell's answer gives a new list from each JSON: the page tells a new
 	// list from argosd by a new array (ColumnTerminal reads who has a shell from it).
 	const publish = () =>
-		push({ kind: 'sessions', sessions: JSON.parse(JSON.stringify(sessions)), outside: [], profiles });
+		push({
+			kind: 'sessions',
+			sessions: JSON.parse(JSON.stringify(sessions)),
+			outside: [],
+			profiles,
+			// A scene may bring groups of the rail (window.__groups), as argosd lists them.
+			...(window.__groups ? { groups: window.__groups } : {})
+		});
 	window.__push = push;
 	window.__publish = publish;
 	// As argosd's pause (`argos_core::pause`): what is at rest closes, the rest freezes, and the band
@@ -219,6 +226,24 @@
 					const volta = window.__voltaOf?.(profile) ?? { title_count: 0, items: [], seen: [] };
 					setTimeout(() => push({ kind: 'asks', profile, volta }), 0);
 				}
+				// As argosd: the Hoje of a profile on a message of its own, then the reply. A scene says what
+				// it is (window.__todayOf); with none nothing waits.
+				if (args.body.op === 'today') {
+					const profile = args.body.profile ?? 'workspace';
+					const mine = window.__todayOf?.(profile) ?? { timed: [], untimed: [], tally: {} };
+					const cut = window.__todayLeftOf?.(profile) ?? { since: null, left: [] };
+					const left = cut.left.filter((l) => !(window.__todayKept ?? []).includes(l.entry.id));
+					setTimeout(() => push({ kind: 'today', profile, mine, since: cut.since, left, news: cut.news ?? [], fronts: cut.fronts ?? { moving: [], stopped: 0, closed: 0 }, at: Math.floor(Date.now() / 1000) }), 0);
+				}
+				// As argosd: the work queue on a message of its own, then the reply. A scene says what it
+				// is (window.__queue); with none nothing runs.
+				if (args.body.op === 'queue') {
+					const q = window.__queue ?? { classes: [] };
+					setTimeout(() => push({ kind: 'queue', classes: q.classes, bare: q.bare }), 0);
+				}
+				// His look and his undo, kept where a scene reads them.
+				if (args.body.op === 'today_seen') (window.__todaySeen ??= []).push(args.body.profile ?? null);
+				if (args.body.op === 'today_keep') (window.__todayKept ??= []).push(args.body.item);
 				// As argosd: a profile's board of the fronts on a message of its own, then the reply. A scene
 				// says what it is (window.__boardOf); with none no sector wrote one.
 				if (args.body.op === 'board') {
@@ -361,6 +386,8 @@
 				return out;
 			}
 			if (cmd === 'plugin:path|resolve_directory') return home;
+			// The folder picker: a scene says what he picks, one list per opening (window.__picks).
+			if (cmd === 'plugin:dialog|open') return window.__picks?.shift() ?? null;
 			if (cmd === 'plugin:event|listen') {
 				(listeners[args.event] ??= []).push(args.handler);
 				return args.handler;

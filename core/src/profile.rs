@@ -154,6 +154,32 @@ impl ProfileTable {
         }
     }
 
+    /// A folder given by its real path, said under the root that holds it as the table writes
+    /// that root (`real` resolves a root, as in `resolved`): the longest root whose real path
+    /// holds it. What the rail reads with `of` is then the profile the real path is in. A folder
+    /// under no root, or under a root with no link, stays as it is.
+    pub fn as_written(&self, real: impl Fn(&str) -> Option<String>, folder: &str) -> String {
+        let folder = folder.trim_end_matches('/');
+        self.roots
+            .iter()
+            .filter_map(|(_, root)| {
+                let resolved = real(root).unwrap_or_else(|| root.clone());
+                let resolved = resolved.trim_end_matches('/').to_string();
+                within(folder, &resolved).then_some((root, resolved))
+            })
+            .max_by_key(|(_, resolved)| resolved.len())
+            .map_or_else(
+                || folder.to_string(),
+                |(root, resolved)| {
+                    format!(
+                        "{}{}",
+                        root.trim_end_matches('/'),
+                        &folder[resolved.len()..]
+                    )
+                },
+            )
+    }
+
     /// The roots of a profile, in the table's order; none for an id the table does not have.
     pub fn roots_of(&self, id: &str) -> Vec<String> {
         self.roots
@@ -742,6 +768,20 @@ mod tests {
         let nested = ProfileTable::parse("a\t/h/x\nb\t/h/x/y\na\t/h/x/y/z\npadrao\ta\n").unwrap();
         assert_eq!(nested.fenced_from("a", &nested.roots_of("a")), ["/h/x/y"]);
         assert!(within("/h/x/y/z/nota.md", "/h/x/y"));
+    }
+
+    #[test]
+    fn a_real_folder_is_said_under_the_root_as_the_table_writes_it() {
+        let t = ProfileTable::parse("oficina\t/h/atalho\nloja\t/h/x\npadrao\tw\n").unwrap();
+        let real = |p: &str| (p == "/h/atalho").then(|| "/h/real".to_string());
+        // Under a root reached through a link: the link's path, which the rail reads as that profile.
+        assert_eq!(t.as_written(real, "/h/real/loja"), "/h/atalho/loja");
+        assert_eq!(t.as_written(real, "/h/real"), "/h/atalho");
+        assert_eq!(t.of(&t.as_written(real, "/h/real/loja")), "oficina");
+        // A root with no link, and a folder under no root, stay as they are.
+        assert_eq!(t.as_written(real, "/h/x/a"), "/h/x/a");
+        assert_eq!(t.as_written(real, "/h/real-antiga/a"), "/h/real-antiga/a");
+        assert_eq!(t.as_written(real, "/h/fora"), "/h/fora");
     }
 
     #[test]

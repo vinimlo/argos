@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest';
 
-import { assignmentOptions, centralRail, type CompanyView } from '../src/lib/companyRail';
+import { assignmentOptions, centralRail, railGroups, type CompanyView } from '../src/lib/companyRail';
 import type { SessionView } from '../src/lib/types';
 
 // Every name here is invented. The review of #100 asked for these: with `assignmentOptions`
@@ -96,5 +96,38 @@ describe('the Central rail with a company (his yes of 24/11: "podemos adotar ess
 	test('the order is the rail\'s own', () => {
 		const turned = [rail[0], rail[4], rail[1], rail[2], rail[3]];
 		expect(names(centralRail(turned, company, null))).toEqual(['k-loose', 'k-holder', 'k-desk']);
+	});
+});
+
+describe('the Empresa view groups', () => {
+	const groups = (rows: SessionView[]) => railGroups(rows, company).map((g) => [g.label, g.rows.map((r) => r.key)]);
+
+	test('a session asleep and on no post is asleep, not closed', () => {
+		// An asleep row is not open, but it was never closed: it comes back by itself on a message.
+		// Mutation: grouping by `open` alone -> the sleeping rows fall under "Fechadas".
+		const rail = [
+			row('k-central', { central: true }),
+			row('k-holder'),
+			row('k-loose'),
+			row('k-nap', { open: false, asleep: true }),
+			row('k-shut', { open: false })
+		];
+		expect(groups(rail)).toEqual([
+			['A horta', ['k-holder']],
+			['Serviços', []],
+			['Dormindo', ['k-nap']],
+			['Fechadas', ['k-shut']],
+			['Bancada', ['k-loose']]
+		]);
+	});
+
+	test('with none asleep there is no Dormindo group', () => {
+		const rail = [row('k-holder'), row('k-shut', { open: false })];
+		expect(groups(rail).map(([label]) => label)).toEqual(['A horta', 'Serviços', 'Fechadas', 'Bancada']);
+	});
+
+	test('an asleep session hung on a post stays under its sector', () => {
+		const rail = [row('k-holder', { open: false, asleep: true }), row('k-task', { open: false, asleep: true })];
+		expect(groups(rail)[0]).toEqual(['A horta', ['k-holder', 'k-task']]);
 	});
 });

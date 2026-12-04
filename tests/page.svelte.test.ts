@@ -190,7 +190,7 @@ type Body = { op: string } & Record<string, unknown>;
 function fakeTransport() {
 	const asked: Body[] = [];
 	/** What argosd answers each operation, in turn; none left, it answers with no refusal. */
-	const answers: Record<string, (number | string | null)[]> = {};
+	const answers: Record<string, (number | string | null | Partial<Reply>)[]> = {};
 	/** Requests of an operation whose answer the test gives when it chooses, in turn. */
 	const deferred: Record<string, { answer?: (error: string | null) => void }[]> = {};
 	/** Operations whose request fails on the way, as a bug of the page or the shell would. */
@@ -204,7 +204,9 @@ function fakeTransport() {
 			const slot = deferred[b.op]?.shift();
 			if (slot) return new Promise<Reply>((done) => (slot.answer = (error) => done({ error, key: null })));
 			const answer = answers[b.op]?.shift();
-			return typeof answer === 'number' ? { error: null, key: null, mail_left: answer } : { error: answer ?? null, key: null };
+			if (typeof answer === 'number') return { error: null, key: null, mail_left: answer };
+			if (answer !== null && typeof answer === 'object') return { error: null, key: null, ...answer };
+			return { error: answer ?? null, key: null };
 		},
 		async send(body) {
 			asked.push(body as Body);
@@ -1948,15 +1950,29 @@ describe('a card\'s line and his own input in the window', () => {
 });
 
 describe('Tirar do trilho with a command running in the row terminal', () => {
-	test.each([0, 1, 2])('after dismissing a row with %i messages the rail reports only what left', async (count) => {
+	test.each([0, 1, 2])('after dismissing a row with %i messages the rail reports only what went back', async (count) => {
 		const t = await opened([row('k-a', 2, false), row('k-b', 3, true)]);
 		await t.press({ key: '1', metaKey: true });
 		t.answers.dismiss = [count];
 		await t.click('Tirar do trilho');
 		expect(document.querySelector('.rail [data-key="k-a"]')).toBeNull();
 		const note = document.querySelector('.rail .list [role="status"]');
-		expect(note?.textContent ?? null).toBe([null, '1 recado que esperava por ela saiu com a linha.', '2 recados que esperavam por ela saíram com a linha.'][count]);
+		expect(note?.textContent ?? null).toBe([null, '1 recado que esperava por ela foi devolvido.', '2 recados que esperavam por ela foram devolvidos.'][count]);
 		if (count) expect(note?.nextElementSibling?.getAttribute('data-key')).toBe('k-b');
+	});
+
+	test('the rail says the messages nobody took back, with who sent them, after the ones that went back', async () => {
+		// Review of #286: the page passing only `mail_left` to the note kept every test green, and
+		// Tirar do trilho said nothing of the messages that left with no way back.
+		const t = await opened([row('k-a', 2, false), row('k-b', 3, true)]);
+		await t.press({ key: '1', metaKey: true });
+		t.answers.dismiss = [{ mail_left: 1, mail_lost: ['obra', 'horta'] }];
+		await t.click('Tirar do trilho');
+		expect(document.querySelector('.rail [data-key="k-a"]')).toBeNull();
+		const note = document.querySelector('.rail .list [role="status"]');
+		expect(note?.textContent ?? null).toBe(
+			'1 recado que esperava por ela foi devolvido. 2 recados de obra e horta saíram sem volta: ninguém no trilho os recebe.'
+		);
 	});
 
 	test('argosd refuses with RUNNING: he is asked, and his yes asks again with force', async () => {
@@ -1974,7 +1990,7 @@ describe('Tirar do trilho with a command running in the row terminal', () => {
 			{ op: 'dismiss', key: 'k-a', force: true }
 		]);
 		expect(t.dialog()).toBeNull();
-		expect(document.querySelector('.rail [role="status"]')?.textContent).toBe('2 recados que esperavam por ela saíram com a linha.');
+		expect(document.querySelector('.rail [role="status"]')?.textContent).toBe('2 recados que esperavam por ela foram devolvidos.');
 		expect(document.querySelector('header.sheet-head h1')?.textContent).toBe('bancada-3');
 	});
 

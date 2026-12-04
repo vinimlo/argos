@@ -294,6 +294,24 @@ impl Daemon {
         Ok(())
     }
 
+    /// His undo of an exit on the Hoje (`Pending::keep`): the request stays his until it is asked
+    /// again. Only the window, as for the rest of his marks.
+    pub(crate) fn today_keep(
+        &self,
+        client: &Client,
+        asked: Credentials<'_>,
+        id: &str,
+    ) -> Result<(), String> {
+        terminal::the_window(client, asked).map_err(|_| NOT_THE_WINDOW.to_string())?;
+        let mut inner = lock(&self.inner);
+        inner.pending.keep(id, now())?;
+        eprintln!("{}", event(id, "trazido de volta"));
+        for key in inner.pending.rows_of(id) {
+            self.pending_changed(&mut inner, &key);
+        }
+        Ok(())
+    }
+
     /// Whether the other end of `client` is a process inside the open session of row `key`: the
     /// session's process among the sender's ancestors, the sender still the process read when it
     /// connected. Not a wall (every process of his runs as him), but the easy way to speak for a
@@ -335,9 +353,11 @@ impl Daemon {
             eprintln!("argosd: turno {key} recusado");
             return Err(NOT_THE_SESSION.into());
         }
-        // A request may repeat one of another row of its profile and client: the table is read
-        // before the rail is taken.
-        let table = (!elsewhere).then(|| self.profile_table().unwrap_or_default());
+        // A request may repeat one of another row of its profile and client, and a row that ends
+        // its work tells the one that opened it, of its profile: the table is read before the rail
+        // is taken.
+        let read = self.profile_table();
+        let table = read.clone().unwrap_or_default();
         let mut inner = lock(&self.inner);
         // The row's last answers, for argos_read; rows that left the rail lose theirs here.
         let on_rail: Vec<String> = inner.answers.keys().cloned().collect();
@@ -349,10 +369,13 @@ impl Daemon {
         let at = now();
         // A part brings its requests and nothing else: the state line and the answers kept are
         // the final answer's.
+        let mut ended = false;
         if !part {
             inner.watch.soon();
             let turns = inner.answers.entry(key.to_string()).or_default();
+            let before = turns.state.clone();
             argos_core::company::update_line(&mut turns.state, text, at, conversation);
+            ended = argos_core::ended::news(before.as_ref(), turns.state.as_ref());
             turns.last_at = Some(at);
             turns.without_line = if argos_core::front::last_state(text).is_some() {
                 0
@@ -376,7 +399,6 @@ impl Daemon {
                 self.pending_changed(&mut inner, key);
             }
         } else {
-            let table = table.unwrap_or_default();
             let near = {
                 let rows: Vec<(&str, &str)> = inner
                     .registry
@@ -423,6 +445,9 @@ impl Daemon {
         if !part {
             self.front_turn(&mut inner, client, key, text);
             self.sleep_turn(&mut inner, key, text);
+            if ended {
+                self.tell_opener(&mut inner, read.as_ref(), key, text);
+            }
         }
         // The answer also goes to its conversation's old pages, on disk, for both kinds of
         // account: the store's turn is taken before the rail is let go, so the turns land in
@@ -588,7 +613,7 @@ impl Daemon {
 
     /// After a change to a row's requests: the file (when it may be written), every window's list
     /// of that row, then every rail, for the count.
-    fn pending_changed(&self, inner: &mut Inner, key: &str) {
+    pub(crate) fn pending_changed(&self, inner: &mut Inner, key: &str) {
         if inner.pending_writable
             && let Err(e) = save(&self.paths.home, &inner.pending)
         {

@@ -4,16 +4,16 @@
 mod support;
 
 use std::fs;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use argos_core::janus::Activity;
-use argos_core::proto::{Message, Request};
+use argos_core::proto::{Message, Request, SessionView};
 use argos_core::reading::Reading;
 use argos_core::registry::{Registry, RegistryError};
 use support::{
     Opts, TestClient, TestDaemon, background_worker, claude_home, cli, left_behind, reply_error,
-    reply_key, sent_to_background, stop_calls, view, write_janus, write_janus_with, write_record,
-    write_roster,
+    reply_key, resume_everything, resume_profile_everything, sent_to_background, stop_calls, view,
+    write_janus, write_janus_with, write_record, write_roster,
 };
 
 const ID: &str = "f2a9c4e7-1b3d-4f6e-9a8c-2d4b6f8e0a17";
@@ -58,10 +58,42 @@ fn idle_session(d: &TestDaemon, c: &mut TestClient, name: &str, id: &str) -> (St
     (key, pid)
 }
 
-/// Ends the fake by typing `/exit` and waits for the rail to show it closed.
-fn exit_and_wait(c: &mut TestClient, key: &str) {
+/// Ends the fake by typing `/exit` and waits for the rail to show it closed, in a list read
+/// after the `/exit`: one the client kept from before (a row closed, resumed and closed again)
+/// says nothing of this close.
+fn exit_and_wait(d: &TestDaemon, c: &mut TestClient, key: &str) {
     c.input(key, "/exit\r");
-    c.next_sessions(|s| s.iter().any(|v| v.key == key && !v.open));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while view(&rail_now(d), key).open {
+        assert!(Instant::now() < deadline, "{key} did not close");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The rail as argosd sends it to a new connection now, which is closed after.
+fn rail_now(d: &TestDaemon) -> Vec<SessionView> {
+    let mut c = TestClient::connect(&d.socket());
+    let rail = c.next_sessions(|_| true);
+    c.close();
+    rail
+}
+
+/// The rail read on a new connection until `pred` holds, for up to 10 s. A list the client kept
+/// from before a request (the second row closed while the first was still open) holds `pred`
+/// and says nothing of what that request did.
+fn rail_when(d: &TestDaemon, pred: impl Fn(&[SessionView]) -> bool) -> Vec<SessionView> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let rail = rail_now(d);
+        if pred(&rail) {
+            return rail;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the rail never held it: {rail:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
@@ -203,15 +235,14 @@ fn resume_profile_resumes_only_that_profile() {
     wait_activity(&mut c, &there, Activity::Idle);
     let (here, _) = idle_session(&d, &mut c, "pessoal", ID);
     for key in [&here, &there] {
-        exit_and_wait(&mut c, key);
+        exit_and_wait(&d, &mut c, key);
     }
-    let reply = c.request(Request::ResumeProfile {
-        profile: "estudio".into(),
-    });
+    let reply = resume_profile_everything(&mut c, "estudio");
     assert_eq!(reply_error(&reply), None);
     c.wait_text(&there, &format!("args:--resume {ID2} -n da-estudio"));
-    let sessions = c.next_sessions(|s| s.iter().any(|v| v.key == there && v.open));
-    assert!(!view(&sessions, &here).open);
+    let sessions = rail_when(&d, |s| s.iter().any(|v| v.key == there && v.open));
+    let v = view(&sessions, &here);
+    assert_eq!((v.open, v.arriving, v.queued), (false, false, false));
 }
 
 #[test]
@@ -702,7 +733,7 @@ fn rename_of_a_closed_session_goes_with_its_resume() {
     let d = TestDaemon::start(Opts::default());
     let mut c = d.client();
     let (key, _) = idle_session(&d, &mut c, "teste-um", ID);
-    exit_and_wait(&mut c, &key);
+    exit_and_wait(&d, &mut c, &key);
     let reply = c.request(Request::Rename {
         key: key.clone(),
         name: "outro".into(),
@@ -745,6 +776,35 @@ fn command_at_rest_types_it_and_is_not_his_input() {
         view(&TestClient::current(&d.socket()), &key).last_input_at,
         None
     );
+}
+
+#[test]
+fn command_types_nothing_into_claude_codes_agent_view() {
+    // The guard of what argos types, alone, with no conversation in the background: the agent
+    // view's box reads empty (its words are a faint suggestion) and its Enter starts a new
+    // background session (live on 01/12, Claude Code 2.1.334). Its words keep `/rename`, `/exit`,
+    // `command` and the letters out of it.
+    let d = TestDaemon::start(Opts::default());
+    let mut c = d.client();
+    let (key, _) = idle_session(&d, &mut c, "teste-um", ID);
+    let rule = "──────────────────────────────────────────";
+    let view = d.paths.home.join("agentes.txt");
+    fs::write(
+        &view,
+        format!(
+            "   alguma-sessao   stopped   2h\n\n{rule}\n❯ \x1b[2mdescribe a task for a new \
+             session\x1b[22m\n{rule}\n  enter to return · space to reply · ctrl+x to remove\n"
+        ),
+    )
+    .unwrap();
+    c.input(&key, &format!("draw {}\r", view.display()));
+    c.wait_text(&key, "space to reply");
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(
+        command(&mut c, &key, "/effort high").as_deref(),
+        Some(argos_core::command::DRAFT)
+    );
+    nothing_typed(&mut c, &key);
 }
 
 #[test]
@@ -864,7 +924,7 @@ fn command_of_a_closed_or_unknown_session_is_refused() {
     let d = TestDaemon::start(Opts::default());
     let mut c = d.client();
     let (key, _) = idle_session(&d, &mut c, "teste-um", ID);
-    exit_and_wait(&mut c, &key);
+    exit_and_wait(&d, &mut c, &key);
     assert_eq!(
         command(&mut c, &key, "/effort high").as_deref(),
         Some("A sessão está fechada.")
@@ -900,7 +960,7 @@ fn the_rail_says_when_a_session_last_received_input() {
     // Each session has its own.
     assert_eq!(view(&rail, &other).last_input_at, None);
     // Closed, it still says it: its next process may be resumed under him.
-    exit_and_wait(&mut c, &key);
+    exit_and_wait(&d, &mut c, &key);
     let rail = TestClient::current(&d.socket());
     assert!(view(&rail, &key).last_input_at.is_some_and(|t| t >= at));
 }
@@ -1013,7 +1073,7 @@ fn resume_spawns_with_resume_args() {
     let d = TestDaemon::start(Opts::default());
     let mut c = d.client();
     let (key, _) = idle_session(&d, &mut c, "teste-um", ID);
-    exit_and_wait(&mut c, &key);
+    exit_and_wait(&d, &mut c, &key);
     let reply = c.request(Request::Resume { key: key.clone() });
     assert_eq!(reply_error(&reply), None);
     assert_eq!(reply_key(&reply).as_deref(), Some(key.as_str()));
@@ -1062,7 +1122,7 @@ fn resume_with_missing_folder_is_refused() {
     let (key, pid) = c.start_session("teste-um", &cwd);
     write_janus(&d.paths.janus_dir, ID, "waiting", Some("finished"), pid);
     wait_activity(&mut c, &key, Activity::Idle);
-    exit_and_wait(&mut c, &key);
+    exit_and_wait(&d, &mut c, &key);
     fs::remove_dir_all(&folder).unwrap();
     let reply = c.request(Request::Resume { key: key.clone() });
     assert_eq!(
@@ -1091,11 +1151,11 @@ fn resume_all_resumes_every_resumable_closed() {
     // Born with an id, closed before its first message: Claude Code never wrote it down.
     let (never, _) = c.start_session("teste-c", &d.work_str());
     for key in [&a, &b, &never] {
-        exit_and_wait(&mut c, key);
+        exit_and_wait(&d, &mut c, key);
     }
     write_conversation(&d, "-work", ID);
     write_conversation(&d, "-outra", ID2);
-    let reply = c.request(Request::ResumeAll);
+    let reply = resume_everything(&mut c);
     assert_eq!(reply_error(&reply), None);
     c.wait_text(&a, &format!("args:--resume {ID} -n teste-a"));
     c.wait_text(&b, &format!("args:--resume {ID2} -n teste-b"));
@@ -1111,17 +1171,18 @@ fn resume_all_resumes_every_resumable_closed() {
     assert!(view(&sessions, &never).claude_session_id.is_some());
     // With nothing left to resume, it still answers without an error.
     for key in [&a, &b] {
-        exit_and_wait(&mut c, key);
+        exit_and_wait(&d, &mut c, key);
     }
-    c.request(Request::Dismiss {
-        key: a.clone(),
-        force: false,
-    });
-    c.request(Request::Dismiss {
-        key: b.clone(),
-        force: false,
-    });
-    let none = c.request(Request::ResumeAll);
+    for key in [&a, &b] {
+        let reply = c.request(Request::Dismiss {
+            key: key.clone(),
+            force: false,
+        });
+        assert_eq!(reply_error(&reply), None, "the row left the rail");
+    }
+    let rail = rail_now(&d);
+    assert!(rail.iter().all(|v| v.key != a && v.key != b));
+    let none = resume_everything(&mut c);
     assert_eq!(reply_error(&none), None);
 }
 
@@ -1136,7 +1197,7 @@ fn the_list_says_which_closed_rows_have_no_conversation_to_resume() {
     // Born with an id, closed before its first message: Claude Code never wrote it down.
     let (never, _) = c.start_session("teste-c", &d.work_str());
     for key in [&a, &never] {
-        exit_and_wait(&mut c, key);
+        exit_and_wait(&d, &mut c, key);
     }
     let sessions = c.next_sessions(|s| s.iter().any(|v| v.key == never && v.empty));
     assert!(!view(&sessions, &a).empty);
@@ -1154,7 +1215,7 @@ fn dismiss_removes_closed_only() {
         force: false,
     });
     assert_eq!(reply_error(&open).as_deref(), Some("A sessão está aberta."));
-    exit_and_wait(&mut c, &key);
+    exit_and_wait(&d, &mut c, &key);
     let reply = c.request(Request::Dismiss {
         key: key.clone(),
         force: false,
@@ -1291,7 +1352,7 @@ fn create_with_resume_starts_linked() {
     let sessions = c.next_sessions(|s| s.iter().any(|v| v.key == key));
     let v = view(&sessions, &key);
     assert_eq!((v.open, v.claude_session_id.as_deref()), (false, Some(ID)));
-    assert_eq!(reply_error(&c.request(Request::ResumeAll)), None);
+    assert_eq!(reply_error(&resume_everything(&mut c)), None);
     c.next_sessions(|s| s.iter().any(|v| v.key == key && v.open));
     // Open on the rail is before the stand-in runs: its arguments are whole in the file only
     // once it has printed them, which it does after writing them (read empty under load, 10/11).
@@ -1368,12 +1429,19 @@ fn an_outside_session_that_dies_without_ending_still_arrives() {
 
 #[test]
 fn resume_of_a_conversation_open_outside_is_refused() {
-    let d = TestDaemon::start(Opts::default());
+    // The awake held at 0: Retomar todas leaves the rows it takes in the queue of the waves, still
+    // closed. A row it took by mistake is refused at its wave by the resume itself (the
+    // conversation open outside) and leaves the queue, so once the other row is open the rail no
+    // longer shows it: only the queue, held, tells.
+    let d = TestDaemon::start(Opts {
+        waves_awake_max: Some(0),
+        ..Opts::default()
+    });
     let mut c = d.client();
     let (key, _) = idle_session(&d, &mut c, "teste-um", ID);
     let (other, _) = idle_session(&d, &mut c, "teste-dois", ID2);
-    exit_and_wait(&mut c, &key);
-    exit_and_wait(&mut c, &other);
+    exit_and_wait(&d, &mut c, &key);
+    exit_and_wait(&d, &mut c, &other);
     // He opened the first conversation again in iTerm.
     let elsewhere = outside(&d, ID);
     std::thread::sleep(Duration::from_millis(400));
@@ -1382,10 +1450,10 @@ fn resume_of_a_conversation_open_outside_is_refused() {
         reply_error(&reply).as_deref(),
         Some("Essa conversa está aberta fora do argos; feche-a lá antes de retomar.")
     );
-    assert_eq!(reply_error(&c.request(Request::ResumeAll)), None);
-    let sessions = c.next_sessions(|s| s.iter().any(|v| v.key == other && v.open));
+    assert_eq!(reply_error(&resume_everything(&mut c)), None);
+    let sessions = rail_when(&d, |s| s.iter().any(|v| v.key == other && v.queued));
     let v = view(&sessions, &key);
-    assert_eq!((v.open, v.arriving), (false, false));
+    assert_eq!((v.open, v.arriving, v.queued), (false, false, false));
     gone(elsewhere);
 }
 
@@ -1410,7 +1478,7 @@ fn resume_all_brings_back_a_session_whose_last_life_is_still_closing() {
         ..Opts::default()
     });
     let mut c = d.client();
-    assert_eq!(reply_error(&c.request(Request::ResumeAll)), None);
+    assert_eq!(reply_error(&resume_everything(&mut c)), None);
     let sessions = c.next_sessions(|s| s.iter().any(|v| v.key == "pronta" && v.open));
     let v = view(&sessions, "lenta");
     assert_eq!((v.open, v.arriving), (false, true));
@@ -1650,6 +1718,9 @@ fn cli_against_a_daemon_of_another_version_exits_4() {
                 error: Some(VERSION_MISMATCH.into()),
                 key: None,
                 mail_left: None,
+                mail_lost: None,
+                older_left: None,
+                older_offer: None,
                 nonce: None,
             };
             let _ = (&stream).write_all(proto::encode(&refusal).as_bytes());
@@ -1714,6 +1785,7 @@ fn create_in(c: &mut TestClient, name: &str, cwd: &str, folders: &[String]) -> M
         prompt: None,
         folders: folders.to_vec(),
         nonce: String::new(),
+        auto_title: false,
     })
 }
 
@@ -1762,7 +1834,7 @@ fn a_resume_goes_with_the_extra_folders_the_session_was_born_with() {
     let pid = view(&sessions, &key).pid.unwrap();
     write_janus(&d.paths.janus_dir, ID, "waiting", Some("finished"), pid);
     wait_activity(&mut c, &key, Activity::Idle);
-    exit_and_wait(&mut c, &key);
+    exit_and_wait(&d, &mut c, &key);
     let reply = c.request(Request::Resume { key: key.clone() });
     assert_eq!(reply_error(&reply), None);
     let extra = real(&extra);
@@ -1900,7 +1972,7 @@ fn resuming_a_row_whose_conversation_runs_in_its_own_worker_names_the_stop_and_s
         )
     );
     // Nor in the waves of a "Retomar todas".
-    let all = c.request(Request::ResumeAll);
+    let all = resume_everything(&mut c);
     assert_eq!(reply_error(&all), None);
     std::thread::sleep(Duration::from_millis(800));
     assert!(stop_calls(&d).is_empty(), "{:?}", stop_calls(&d));

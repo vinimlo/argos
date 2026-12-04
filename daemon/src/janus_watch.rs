@@ -10,11 +10,13 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use argos_core::background::{Fork, ROSTER, claude_homes, followed, resumed_from};
+use argos_core::company;
 use argos_core::input_box;
 #[cfg(unix)]
 use argos_core::janus::parse_ps;
 use argos_core::janus::{Activity, JanusRecord, Owner, activity_of, answered, owner, parse_janus};
 use argos_core::pid::reused;
+use argos_core::title::label_from_title;
 #[cfg(unix)]
 use argos_core::title::name_from_title;
 #[cfg(windows)]
@@ -187,11 +189,30 @@ impl Watch {
         }
         let records = newest.into_iter().map(|(k, l)| (k, l.record)).collect();
         let outside = elsewhere.into_iter().map(|(k, l)| (k, l.record)).collect();
-        let titles = daemon
-            .open_sessions()
-            .into_iter()
-            .filter_map(|(key, s)| Some((key, name_from_title(&s.title()?)?)))
+        let open = daemon.open_sessions();
+        let titles = open
+            .iter()
+            .filter_map(|(key, s)| Some((key.clone(), name_from_title(&s.title()?)?)))
             .collect();
+        // The rows born with no name that still wait for theirs, and the title Claude Code wrote.
+        let waiting: HashSet<String> = lock(&daemon.inner)
+            .registry
+            .records
+            .iter()
+            .filter(|r| r.auto_title)
+            .map(|r| r.key.clone())
+            .collect();
+        let labels: Vec<(String, String)> = open
+            .iter()
+            .filter(|(key, _)| waiting.contains(key))
+            .filter_map(|(key, s)| Some((key.clone(), label_from_title(&s.title()?)?)))
+            .collect();
+        // Read before the rail's lock, and only when a title came: a post's name is never taken.
+        let posts = if labels.is_empty() {
+            None
+        } else {
+            daemon.posts_text()
+        };
         daemon.observe(
             records,
             titles,
@@ -199,6 +220,7 @@ impl Watch {
             &forks,
             daemon.paths.janus_dir.is_dir() || daemon.paths.state_dir.is_dir(),
         );
+        daemon.adopt_titles(labels, posts.as_deref());
     }
 
     /// The conversations sent into Claude Code's own background process, among the records of
@@ -375,6 +397,12 @@ impl Daemon {
             } else {
                 inner.forked.insert(key.clone())
             };
+            let background = (id != record.session_id)
+                .then(|| inner.registry.get(&key).map(|r| r.name.clone()))
+                .flatten();
+            if let Some(s) = inner.sessions.get(&key) {
+                s.set_background(background);
+            }
             // Its own record stops where the fork left it ("working", for as long as the window
             // lives): the worker's, newer, says what the line is doing.
             let worker = (id != record.session_id)
@@ -444,6 +472,30 @@ impl Daemon {
             self.changed(&mut inner);
         } else if shown {
             self.publish(&mut inner);
+        }
+    }
+
+    /// The rows born with no name take the title Claude Code gave their conversation
+    /// (`Registry::adopt_title`), and the name it gives, never a post's of `posts`. The log says
+    /// only the row's number: the title and the name it gives come from his first prompt.
+    pub(crate) fn adopt_titles(&self, labels: Vec<(String, String)>, posts: Option<&str>) {
+        if labels.is_empty() {
+            return;
+        }
+        let is_post = |n: &str| posts.is_some_and(|text| company::is_post_anywhere(text, n));
+        let mut inner = lock(&self.inner);
+        let mut saved = false;
+        for (key, label) in labels {
+            let Some(number) = inner.registry.get(&key).map(|r| r.number) else {
+                continue;
+            };
+            if inner.registry.adopt_title(&key, &label, is_post).is_some() {
+                eprintln!("argosd: sessão {number} ganhou título");
+                saved = true;
+            }
+        }
+        if saved {
+            self.changed(&mut inner);
         }
     }
 }

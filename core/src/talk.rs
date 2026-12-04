@@ -19,6 +19,8 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+
+use crate::janus::Activity;
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
@@ -70,6 +72,32 @@ pub const NOT_INSIDE: &str = "Só uma sessão do Argos conversa com outro perfil
 /// checked (review of #251).
 pub const PRIVATE_UNREADABLE: &str =
     "A lista privada do Argos (~/.argos/privado.txt) não leu; nada foi enviado.";
+
+/// A profile's own private list's file is there and does not read: nothing is sent, and the line
+/// names the file.
+pub fn own_private_unreadable(path: &str) -> String {
+    format!("A lista privada do perfil ({path}) não leu; nada foi enviado.")
+}
+/// A client folder's central with no list of its profile's own, or an empty one: nothing leaves,
+/// and it reads where the list goes, never a term of any list.
+pub fn own_private_missing(path: &str) -> String {
+    format!(
+        "A central em pasta de cliente só fala com outro perfil quando a lista privada do perfil dela \
+         existe e tem termos, e ela falta ou está vazia: {path}. Nada foi enviado."
+    )
+}
+
+/// The file of a profile's own private list, under argosd's home: `privado/<id>.txt`, for an id
+/// of lowercase letters, digits, `-` and `_` only; any other id has none, so nothing it names
+/// reaches outside that folder.
+pub fn own_private_file(profile: &str) -> Option<String> {
+    let plain = !profile.is_empty()
+        && profile
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+    plain.then(|| format!("privado/{profile}.txt"))
+}
+
 /// None of his conversations for this session.
 pub const NONE_MINE: &str = "Nenhuma conversa desta sessão com outro perfil.";
 
@@ -93,8 +121,13 @@ pub struct Who<'a> {
 pub struct World<'a> {
     /// Who the caller's profile opens a conversation with (`talks_to`).
     pub talks_to: &'a [String],
-    /// The private list, flat (`stems`).
+    /// The private list, flat (`stems`): every profile's and the caller's own, together.
     pub private: &'a [String],
+    /// The caller's profile's own list (`own_private_file`), flat; None when its file is absent.
+    /// Only this one lets a client folder's central speak: its own message has no second look.
+    pub own_private: Option<&'a [String]>,
+    /// Where that list lives, as a refusal names it.
+    pub own_private_path: &'a str,
     /// Each profile's word (`profile::labels`).
     pub labels: &'a BTreeMap<String, String>,
     pub now: i64,
@@ -236,7 +269,7 @@ pub struct Delivery {
     pub at: i64,
 }
 
-/// What argosd knows of a delivery's row at a Janus tick (`seat`).
+/// What argosd knows of a delivery's row at a Janus tick (`seat`, `hold`).
 #[derive(Clone, Copy, Debug)]
 pub struct Row {
     pub open: bool,
@@ -245,17 +278,42 @@ pub struct Row {
     pub queued: bool,
     /// Held by a pause: the resume brings it back.
     pub paused: bool,
-    /// Open, at rest, the box empty and the next text due (`mail::ready`), none typed this tick.
-    pub ready: bool,
+    /// Its Claude Code runs in argosd's terminal.
+    pub live: bool,
+    /// What its state says it does; None with no state.
+    pub activity: Option<Activity>,
+    /// When it entered that state, in Unix seconds.
+    pub since: Option<i64>,
+    /// When argos last typed a text into it, a message's or a talk's (`Mail::last`).
+    pub last: Option<i64>,
+    /// A text was typed into it at this tick.
+    pub typed_now: bool,
     /// Its last line waits on him.
     pub waits_on_him: bool,
+}
+
+/// Whether a row's prompt takes a text: at rest, with or without a command of his running
+/// behind it. The command runs on; a text typed now starts the next turn beside it, the box known
+/// empty as for anything argos types (defect of 03/12: a central with a command behind her all
+/// afternoon never took the conversation on its way to her).
+pub fn at_rest(activity: Option<Activity>) -> bool {
+    matches!(activity, Some(Activity::Idle | Activity::Background))
+}
+
+/// Whether an open row takes the next text now: running, at rest, none typed this tick, and the
+/// turn of the last one typed over (`mail::ready`).
+fn ready(r: &Row, now: i64) -> bool {
+    r.open
+        && r.live
+        && !r.typed_now
+        && crate::mail::ready(at_rest(r.activity), r.since, r.last, now)
 }
 
 /// Where the row of a delivery stands: none is gone; a paused one waits for the resume, never
 /// handed back; a closed one sleeps (or is on its way back) or is gone; an open one is ready or
 /// busy. A session that waits on him keeps its turn for his answer; a central gets hers, as the
 /// watcher's notice does (`for_session` false).
-pub fn seat(row: Option<&Row>, for_session: bool) -> Seat {
+pub fn seat(row: Option<&Row>, for_session: bool, now: i64) -> Seat {
     match row {
         None => Seat::Gone,
         Some(r) if r.paused => Seat::Busy,
@@ -266,9 +324,120 @@ pub fn seat(row: Option<&Row>, for_session: bool) -> Seat {
                 Seat::Gone
             }
         }
-        Some(r) if r.ready && !(for_session && r.waits_on_him) => Seat::Ready,
+        Some(r) if ready(r, now) && !(for_session && r.waits_on_him) => Seat::Ready,
         Some(_) => Seat::Busy,
     }
+}
+
+/// What holds a delivery its row does not take now, for its writer to read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hold {
+    /// No central of the profile is open.
+    NoCentral,
+    /// Closed, asleep or in the queue of the waves: it comes back by itself.
+    Waking,
+    /// Held by the pause until the resume.
+    Paused,
+    /// At work, since.
+    Working(Option<i64>),
+    /// A question, a permission or a failed turn on its screen, or its last line waits on him.
+    AsksHim(Option<i64>),
+    /// Opening, or no state says what it does.
+    Opening,
+    /// Argos typed a text into it at this time, and the turn that text started is not over.
+    Turn(i64),
+    /// At rest, but its box is not known empty; with a command of his behind it since, if so.
+    Draft { background: Option<i64> },
+}
+
+/// Why a delivery waits, and for whom: "central de Loja", "sessão atende".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Wait {
+    pub hold: Hold,
+    pub whom: String,
+}
+
+/// What holds a delivery whose row is at `row`; None when the row takes it now (`seat`). The box
+/// is the daemon's to know: a ready row whose box was not empty is `Hold::Draft`.
+pub fn hold(row: Option<&Row>, for_session: bool, now: i64) -> Option<Hold> {
+    let Some(r) = row else {
+        return Some(Hold::NoCentral);
+    };
+    if r.paused {
+        return Some(Hold::Paused);
+    }
+    if !r.open {
+        return Some(if r.asleep || r.queued {
+            Hold::Waking
+        } else {
+            Hold::NoCentral
+        });
+    }
+    if seat(row, for_session, now) == Seat::Ready {
+        return None;
+    }
+    Some(match r.activity {
+        _ if !r.live => Hold::Opening,
+        Some(Activity::Working) => Hold::Working(r.since),
+        Some(Activity::Waiting) => Hold::AsksHim(r.since),
+        Some(Activity::Idle | Activity::Background) if for_session && r.waits_on_him => {
+            Hold::AsksHim(r.since)
+        }
+        Some(Activity::Idle | Activity::Background) => Hold::Turn(if r.typed_now {
+            now
+        } else {
+            r.last.unwrap_or(now)
+        }),
+        Some(Activity::Starting | Activity::Unknown) | None => Hold::Opening,
+    })
+}
+
+/// Whom a delivery waits for, in his words: "central de Loja", "sessão de Loja". Never its row's
+/// name: the writer may be of another profile, and a session's name may be a client's.
+pub fn whom(labels: &BTreeMap<String, String>, d: &Delivery) -> String {
+    let side = if d.session.is_some() {
+        "sessão"
+    } else {
+        "central"
+    };
+    format!("{side} de {}", label(labels, &d.profile))
+}
+
+/// A wait in his words, his hours by `offset`: "a central de Loja está trabalhando desde 14:28".
+pub fn wait_words(w: &Wait, offset: i64) -> String {
+    let whom = &w.whom;
+    let since = |at: Option<i64>| {
+        at.map(|t| format!(" desde {}", clock(t, offset)))
+            .unwrap_or_default()
+    };
+    match w.hold {
+        Hold::NoCentral => format!("nenhuma {whom} está aberta"),
+        Hold::Waking => format!("a {whom} dorme e volta pela fila das ondas"),
+        Hold::Paused => format!("a {whom} está pausada até o Retomar"),
+        Hold::Working(at) => format!("a {whom} está trabalhando{}", since(at)),
+        Hold::AsksHim(at) => format!("a {whom} espera por ele{}", since(at)),
+        Hold::Opening => format!("a {whom} está abrindo, ou nada diz o que ela faz"),
+        Hold::Turn(at) => format!(
+            "a {whom} recebeu um texto do Argos às {}, e o turno dele não acabou",
+            clock(at, offset)
+        ),
+        Hold::Draft { background: None } => {
+            format!("a caixa de entrada da {whom} não está sabidamente vazia")
+        }
+        Hold::Draft {
+            background: Some(at),
+        } => format!(
+            "a {whom} tem um comando em segundo plano{}, e a caixa de entrada dela não está \
+             sabidamente vazia",
+            since(Some(at))
+        ),
+    }
+}
+
+/// An hour of his day, `HH:MM`.
+fn clock(at: i64, offset: i64) -> String {
+    let s = (at + offset).rem_euclid(DAY);
+    format!("{:02}:{:02}", s / 3600, s % 3600 / 60)
 }
 
 /// Whether a row is a client's: its folder or one of its extra folders, each by the real path
@@ -355,10 +524,12 @@ pub fn flat(text: &str) -> String {
 }
 
 /// The private list from its file: one term per line, a line starting with `#` a comment, each
-/// read flat.
+/// read flat. White space and format characters (`is_cf`: a byte-order mark, a zero-width space)
+/// are read away at both ends before the `#` is looked for, so a list of comments only stays
+/// empty whatever the editor wrote before them.
 pub fn stems(text: &str) -> Vec<String> {
     text.lines()
-        .map(str::trim)
+        .map(|l| l.trim_matches(|c: char| c.is_whitespace() || is_cf(c)))
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(flat)
         .filter(|s| !s.is_empty())
@@ -573,16 +744,39 @@ impl Book {
         line.to_string()
     }
 
+    /// A row in a client folder speaks to another profile only as its profile's central, toward a
+    /// profile its own declares (`talks_to`), and only while its profile's own list holds a term.
+    /// Every other row there hears `plain`.
+    fn check_client(
+        &mut self,
+        who: &Who,
+        w: &World,
+        conv: Option<&str>,
+        toward: &str,
+        plain: &str,
+    ) -> Result<(), String> {
+        if !who.of_client {
+            return Ok(());
+        }
+        if !who.central || !w.talks_to.iter().any(|p| p == toward) {
+            return Err(self.refused("client", plain, who, w.now, conv));
+        }
+        if w.own_private.is_none_or(|l| l.is_empty()) {
+            let line = own_private_missing(w.own_private_path);
+            return Err(self.refused("private_list", &line, who, w.now, conv));
+        }
+        Ok(())
+    }
+
     fn check_content(
         &mut self,
         who: &Who,
         w: &World,
         conv: Option<&str>,
+        toward: &str,
         texts: &[&str],
     ) -> Result<(), String> {
-        if who.of_client {
-            return Err(self.refused("client", CLIENT, who, w.now, conv));
-        }
+        self.check_client(who, w, conv, toward, CLIENT)?;
         if texts.iter().any(|t| carries(t, w.private)) {
             return Err(self.refused("private", PRIVATE, who, w.now, conv));
         }
@@ -772,7 +966,7 @@ impl Book {
         if to == who.profile || !w.talks_to.iter().any(|p| p == to) {
             return Err(self.refused("direction", DIRECTION, who, w.now, None));
         }
-        self.check_content(who, w, None, &[subject, text])?;
+        self.check_content(who, w, None, to, &[subject, text])?;
         if !who.central {
             let held = self
                 .conversations
@@ -850,7 +1044,7 @@ impl Book {
         if self.conversations[c].closed.is_some() {
             return Err(self.refused("closed", CLOSED, who, w.now, Some(conversation)));
         }
-        self.check_content(who, w, Some(conversation), &[text])?;
+        self.check_content(who, w, Some(conversation), &to, &[text])?;
         if self.today(w.now, w.offset, |m| m.conversation == conversation) >= CONVERSATION_DAY_CAP {
             if !self.capped_today(conversation, w.now, w.offset) {
                 self.event(
@@ -1038,15 +1232,13 @@ impl Book {
         }
         match (action, reason) {
             ("encerrar", Some(reason)) => {
-                if who.of_client {
-                    return Err(self.refused(
-                        "client",
-                        CLIENT_CLOSE,
-                        who,
-                        w.now,
-                        Some(conversation),
-                    ));
-                }
+                let conv = &self.conversations[c];
+                let toward = if conv.opener == who.profile {
+                    conv.peer.clone()
+                } else {
+                    conv.opener.clone()
+                };
+                self.check_client(who, w, Some(conversation), &toward, CLIENT_CLOSE)?;
                 if carries(&reason, w.private) {
                     return Err(self.refused(
                         "private",
@@ -1176,9 +1368,44 @@ impl Book {
         (!closed.by_session || closed.profile == who.profile).then(|| closed.reason.clone())
     }
 
+    /// What holds the delivery of a message on its way, as the last tick found it (`waits`, by
+    /// delivery id): the review by its writer's central while it waits to leave, the entry or the
+    /// handoff once it left. None once typed, or before a tick looked at it.
+    fn held<'w>(&self, m: &Message, waits: &'w BTreeMap<u64, Wait>) -> Option<&'w Wait> {
+        if m.delivered {
+            return None;
+        }
+        let doors: &[Door] = match m.exit {
+            Exit::Waiting => &[Door::Review],
+            Exit::Released | Exit::Own => &[Door::Arrival, Door::Handoff],
+            _ => return None,
+        };
+        self.deliveries
+            .iter()
+            .filter(|d| d.message.as_deref() == Some(m.id.as_str()) && doors.contains(&d.door))
+            .find_map(|d| waits.get(&d.id))
+    }
+
     /// The conversations the caller wrote in or speaks for, newest first, each with what of it the
-    /// caller may read: its own messages and those of the other side that reached it.
-    pub fn mine(&self, who: &Who, labels: &BTreeMap<String, String>) -> String {
+    /// caller may read: its own messages and those of the other side that reached it. A message
+    /// on its way says what holds it (`waits`, the last tick's), his hours by `offset`.
+    pub fn mine(
+        &self,
+        who: &Who,
+        labels: &BTreeMap<String, String>,
+        waits: &BTreeMap<u64, Wait>,
+        offset: i64,
+    ) -> String {
+        // "saiu" becomes why it waits; "aguardando saída" keeps it, with why.
+        let with_wait = |word: &str, m: Option<&Message>| -> String {
+            match m.and_then(|m| self.held(m, waits)) {
+                Some(w) if word == "saiu" => format!("esperando: {}", wait_words(w, offset)),
+                Some(w) if word == "aguardando saída" => {
+                    format!("{word}, esperando: {}", wait_words(w, offset))
+                }
+                _ => word.to_string(),
+            }
+        };
         let key = who.key;
         let mut lines: Vec<String> = Vec::new();
         for (c, conv) in self.conversations.iter().enumerate().rev() {
@@ -1223,6 +1450,7 @@ impl Book {
             if !lines.is_empty() {
                 lines.push(String::new());
             }
+            let word = with_wait(word, last);
             lines.push(format!(
                 "## {} ({}) · com {other} · {word}{reason}",
                 conv.subject, conv.kind
@@ -1232,7 +1460,7 @@ impl Book {
                 if m.from_session == key {
                     lines.push(format!(
                         "- você [{}]: {}",
-                        state_words(m.exit, m.delivered),
+                        with_wait(state_words(m.exit, m.delivered), Some(m)),
                         m.text
                     ));
                 } else {

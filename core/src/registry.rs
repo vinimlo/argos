@@ -15,6 +15,10 @@ pub const MAX_NUMBER: u8 = 99;
 
 /// The version of `sessions.json` this registry reads and writes.
 const FILE_VERSION: u32 = 1;
+/// A row closed this long (2 min) before argosd started was closed by the restart: the drain's
+/// ceiling (`drain::DRAIN_MAX_MS`, 60 s), then the bootout and the bootstrap. The drain of an
+/// earlier argosd leaves no mark of its own, so the closing time is what tells.
+pub const RESTART_BACK_SECS: i64 = 120;
 const CENTRAL_NAME: &str = "central";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -52,6 +56,19 @@ pub struct Record {
     /// waves, and "Retomar todas" and `argos_wake` leave it. Written only while it is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub paused: bool,
+    /// Closed by the restart this life began with (`after_restart`): its way back does not wait
+    /// for the awake (`queue::AWAKE_MAX`). Never written: each life reads it from the closing
+    /// times; it ends when the row opens again.
+    #[serde(skip)]
+    pub back: bool,
+    /// The words the rail shows for it, from the title Claude Code gave its conversation
+    /// (`title::label_from_title`); none for a row he named. Written only when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Born with no name, so Claude Code titles its conversation from the first prompt: it is
+    /// born and resumed without `-n` until `adopt_title` takes the title. Written only while it waits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_title: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +160,9 @@ impl Registry {
             asleep: false,
             opened_by: None,
             paused: false,
+            back: false,
+            title: None,
+            auto_title: false,
         });
         Ok(self.records.last().expect("just pushed"))
     }
@@ -175,6 +195,9 @@ impl Registry {
                     asleep: false,
                     opened_by: None,
                     paused: false,
+                    back: false,
+                    title: None,
+                    auto_title: false,
                 });
                 self.records.len() - 1
             }
@@ -201,6 +224,19 @@ impl Registry {
         }
     }
 
+    /// A closed row taken out of the queue of the waves (`argos_unqueue`): it stays closed on the
+    /// rail for him to resume, no longer asleep (a message would put it back in the queue) and no
+    /// longer back from a restart.
+    pub fn unqueue(&mut self, key: &str) -> Result<(), RegistryError> {
+        let i = self.position(key).ok_or(RegistryError::Unknown)?;
+        if self.records[i].closed_at.is_none() {
+            return Err(RegistryError::NotClosed);
+        }
+        self.records[i].asleep = false;
+        self.records[i].back = false;
+        Ok(())
+    }
+
     /// A session the pause closed at rest: closed, and paused.
     pub fn pause_close(&mut self, key: &str, now: i64) {
         if let Some(i) = self.position(key) {
@@ -219,6 +255,7 @@ impl Registry {
         self.records[i].arriving = false;
         self.records[i].asleep = false;
         self.records[i].paused = false;
+        self.records[i].back = false;
         Ok(())
     }
 
@@ -244,7 +281,45 @@ impl Registry {
             return Err(RegistryError::Taken);
         }
         self.records[i].name = name.to_string();
+        // A name of his own (the window's Renomear, a `/rename` in the session) wins over the title.
+        self.records[i].title = None;
+        self.records[i].auto_title = false;
         Ok(())
+    }
+
+    /// A row born with no name waits for its title (`auto_title`).
+    pub fn wait_for_title(&mut self, key: &str) {
+        if let Some(i) = self.position(key) {
+            self.records[i].auto_title = true;
+        }
+    }
+
+    /// The title Claude Code gave the conversation of a row that waits for one: the rail shows
+    /// `label`, and the row takes the name it gives (`name::name_from_label`), the first free one
+    /// that is not a post's (`is_post`), or keeps its own when none is. Once: the row waits no more.
+    /// The old name and the new one when it changed; None for a row that does not wait.
+    pub fn adopt_title(
+        &mut self,
+        key: &str,
+        label: &str,
+        is_post: impl Fn(&str) -> bool,
+    ) -> Option<(String, String)> {
+        let i = self.position(key)?;
+        let r = &self.records[i];
+        if !r.auto_title || r.central || r.closed_at.is_some() {
+            return None;
+        }
+        let old = r.name.clone();
+        let name = crate::name::name_from_label(label)
+            .and_then(|base| {
+                crate::name::free_name(&base, |n| is_post(n) || self.name_taken(n, Some(key)))
+            })
+            .unwrap_or_else(|| old.clone());
+        let r = &mut self.records[i];
+        r.title = Some(label.to_string());
+        r.auto_title = false;
+        r.name = name.clone();
+        Some((old, name))
     }
 
     /// Whether `dismiss` would take the session off the rail, without taking it: what the
@@ -356,11 +431,18 @@ impl Registry {
         before - self.records.len()
     }
 
-    /// The background process started again: no session it had is alive any more.
-    pub fn after_restart(&mut self, now: i64) {
+    /// The background process started again: no session it had is alive any more. The rows it
+    /// closes, and the ones closed in the `RESTART_BACK_SECS` before (by the drain), are marked
+    /// `back`, but not one asleep, paused or waiting for a conversation alive outside argos,
+    /// which come back their own way; how many.
+    pub fn after_restart(&mut self, now: i64) -> usize {
+        let mut back = 0;
         for r in &mut self.records {
-            r.closed_at.get_or_insert(now);
+            let closed = *r.closed_at.get_or_insert(now);
+            r.back = now - closed <= RESTART_BACK_SECS && !r.asleep && !r.paused && !r.arriving;
+            back += usize::from(r.back);
         }
+        back
     }
 
     /// `{"v":1,"sessions":[...]}`
@@ -619,6 +701,51 @@ mod tests {
     }
 
     #[test]
+    fn the_rows_a_restart_closed_are_marked_until_they_open() {
+        let mut r = Registry::default();
+        for (key, name) in [("a", "um"), ("b", "dois"), ("c", "tres"), ("d", "quatro")] {
+            r.add(key.into(), name, "/w", 0).unwrap();
+        }
+        r.add("e".into(), "cinco", "/w", 0).unwrap();
+        // b: closed by the drain just before the bootout; c: closed by him long before.
+        r.close("b", 1_000 - RESTART_BACK_SECS);
+        r.close("c", 1_000 - RESTART_BACK_SECS - 1);
+        // d slept just before; e waits for a pause.
+        r.close("d", 990);
+        r.records[3].asleep = true;
+        r.close("e", 990);
+        r.records[4].paused = true;
+        assert_eq!(r.after_restart(1_000), 2);
+        let back = |r: &Registry, key: &str| r.get(key).unwrap().back;
+        assert!(back(&r, "a"), "open when argosd died");
+        assert!(back(&r, "b"), "closed by the drain");
+        assert!(!back(&r, "c"));
+        assert!(!back(&r, "d"), "a sleeping row wakes as always");
+        assert!(!back(&r, "e"), "the pause brings its rows back");
+        // Not written: a later life reads it again from the closing times.
+        assert!(!r.to_json().contains("back"));
+        r.reopen("a").unwrap();
+        assert!(!back(&r, "a"), "open again, it is an ordinary row");
+    }
+
+    #[test]
+    fn a_row_taken_out_of_the_queue_stays_closed_on_the_rail_neither_asleep_nor_back() {
+        let mut r = Registry::default();
+        r.add("a".into(), "um", "/w", 0).unwrap();
+        r.add("b".into(), "dois", "/w", 0).unwrap();
+        assert_eq!(r.unqueue("a"), Err(RegistryError::NotClosed));
+        assert_eq!(r.unqueue("x"), Err(RegistryError::Unknown));
+        r.sleep("a", 10);
+        r.records[0].back = true;
+        r.unqueue("a").unwrap();
+        let a = r.get("a").unwrap();
+        assert_eq!(a.closed_at, Some(10), "it keeps the time it closed at");
+        assert!(!a.asleep, "a message no longer wakes it: he resumes it");
+        assert!(!a.back);
+        assert_eq!(r.records.len(), 2, "it stays on the rail");
+    }
+
+    #[test]
     fn reopen_keeps_key_number_and_name() {
         let mut r = Registry::default();
         r.add("a".into(), "um", "/w", 0).unwrap();
@@ -642,6 +769,73 @@ mod tests {
         );
         r.rename("a", "novo").unwrap();
         assert_eq!(r.get("a").unwrap().name, "novo");
+    }
+
+    #[test]
+    fn a_row_born_with_no_name_takes_its_title_once() {
+        let mut r = Registry::default();
+        r.add("a".into(), "loja", "/w", 0).unwrap();
+        r.add("b".into(), "revisar-pr-70", "/w", 0).unwrap();
+        // A row that does not wait never takes a title.
+        assert_eq!(r.adopt_title("a", "Revisar PR 70", |_| false), None);
+        r.wait_for_title("a");
+        assert_eq!(
+            r.adopt_title("a", "Revisar PR 70", |_| false),
+            Some(("loja".into(), "revisar-pr-70-2".into()))
+        );
+        let a = r.get("a").unwrap();
+        assert_eq!(a.title.as_deref(), Some("Revisar PR 70"));
+        assert!(!a.auto_title);
+        // Once.
+        assert_eq!(r.adopt_title("a", "Outra coisa", |_| false), None);
+    }
+
+    #[test]
+    fn a_title_never_gives_a_post_s_name_and_one_with_no_letters_keeps_the_name() {
+        let mut r = Registry::default();
+        r.add("a".into(), "loja", "/w", 0).unwrap();
+        r.wait_for_title("a");
+        assert_eq!(
+            r.adopt_title("a", "Chefe", |n| n == "chefe"),
+            Some(("loja".into(), "chefe-2".into()))
+        );
+        r.add("b".into(), "caixa", "/w", 0).unwrap();
+        r.wait_for_title("b");
+        assert_eq!(
+            r.adopt_title("b", "🚀", |_| false),
+            Some(("caixa".into(), "caixa".into()))
+        );
+        assert_eq!(r.get("b").unwrap().title.as_deref(), Some("🚀"));
+    }
+
+    #[test]
+    fn a_name_of_his_own_takes_the_title_away() {
+        let mut r = Registry::default();
+        r.add("a".into(), "loja", "/w", 0).unwrap();
+        r.wait_for_title("a");
+        r.adopt_title("a", "Revisar PR 70", |_| false);
+        r.rename("a", "meu-nome").unwrap();
+        let a = r.get("a").unwrap();
+        assert_eq!((a.title.as_deref(), a.auto_title), (None, false));
+        // A row still waiting stops waiting too.
+        r.add("b".into(), "caixa", "/w", 0).unwrap();
+        r.wait_for_title("b");
+        r.rename("b", "outro").unwrap();
+        assert!(!r.get("b").unwrap().auto_title);
+    }
+
+    #[test]
+    fn the_title_is_written_only_when_there_is_one() {
+        let mut r = Registry::default();
+        r.add("a".into(), "loja", "/w", 0).unwrap();
+        assert!(!r.to_json().contains("title"));
+        r.wait_for_title("a");
+        assert!(r.to_json().contains("\"auto_title\":true"));
+        r.adopt_title("a", "Revisar PR 70", |_| false);
+        let json = r.to_json();
+        assert!(json.contains("\"title\":\"Revisar PR 70\""), "{json}");
+        assert!(!json.contains("auto_title"), "{json}");
+        assert_eq!(Registry::from_json(&json).unwrap(), r);
     }
 
     #[test]

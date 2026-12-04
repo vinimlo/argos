@@ -212,13 +212,57 @@ export function afterDismiss(refusal: string | null, dialogOpen: boolean): 'done
 	return refusal === RUNNING && !dialogOpen ? 'ask' : 'refused';
 }
 
-/** The same singular and plural as mail::left_with; an older daemon sends no count. */
-export function dismissNote(count?: number): string | null {
-	if (!count) return null;
-	return count === 1 ? '1 recado que esperava por ela saiu com a linha.' : `${count} recados que esperavam por ela saíram com a linha.`;
+/**
+ * The same words as mail::left_with: the messages that went back and the ones nobody took, with who
+ * sent them (`lost`, one name per message); an older daemon sends no count.
+ */
+export function dismissNote(count?: number, lost: string[] = []): string | null {
+	const back = !count
+		? null
+		: count === 1
+			? '1 recado que esperava por ela foi devolvido.'
+			: `${count} recados que esperavam por ela foram devolvidos.`;
+	const names = [...new Set(lost)];
+	const who = names.length > 1 ? `${names.slice(0, -1).join(', ')} e ${names[names.length - 1]}` : (names[0] ?? '');
+	const gone = !lost.length
+		? null
+		: lost.length === 1
+			? `1 recado de ${who} saiu sem volta: ninguém no trilho o recebe.`
+			: `${lost.length} recados de ${who} saíram sem volta: ninguém no trilho os recebe.`;
+	return back && gone ? `${back} ${gone}` : (back ?? gone);
 }
 
-export type RailNotice = { key: string | null; text: string; formerPlace?: { before: string | null; profile: string } };
+/**
+ * A Retomar todas's note of the closed rows the last restart did not close, which it left out and
+ * which only a second Retomar todas asks for; none, or an older daemon, says nothing.
+ */
+export function olderNote(count?: number): string | null {
+	if (!count) return null;
+	return count === 1
+		? '1 sessão que o último reinício não fechou ficou de fora. Retomar todas de novo a traz também.'
+		: `${count} sessões que o último reinício não fechou ficaram de fora. Retomar todas de novo traz também essas.`;
+}
+
+/** How long the note is on the rail before a Retomar todas answers it: a double click is no answer. */
+export const OLDER_CONFIRM_MS = 1_000;
+
+/**
+ * The offer a Retomar todas of `profile` at `now` sends back, when it answers the note on the rail
+ * long enough; argosd brings the rows only while that offer still holds (a note of before a
+ * restart, or whose rows changed, brings nothing).
+ */
+export function olderAnswer(notice: RailNotice | null, profile: string, now: number): string | null {
+	const older = notice?.older;
+	return older && older.profile === profile && now - older.at >= OLDER_CONFIRM_MS ? older.offer : null;
+}
+
+export type RailNotice = {
+	key: string | null;
+	text: string;
+	formerPlace?: { before: string | null; profile: string };
+	/** A Retomar todas's note of the older rows it left out, for `profile`, shown at `at` (ms), with argosd's offer. */
+	older?: { profile: string; at: number; offer: string };
+};
 
 /** Where an outside session lives, in a word. */
 export const HOST_LABEL: Record<Host, string> = {
@@ -305,3 +349,6 @@ export function whereLine(cwd: string, folders: string[] | undefined, home: stri
 	const last = more.pop();
 	return `${own}, com ${more.length ? `${more.join(', ')} e ${last}` : last}`;
 }
+
+/** The words a row shows: the title Claude Code gave its conversation (a group's "+"), or its name. */
+export const shownName = (s: Pick<SessionView, 'name' | 'title'>): string => s.title || s.name;

@@ -9,7 +9,8 @@
 use argos_core::queue::{AWAKE_MAX, Ask, Asked, Class, Queue, Urgency};
 use argos_core::waves::{
     GROWTH_WINDOW_MS, Gate, Kind, MAX_GROWTH, MAX_STARTING, MAX_SWAPOUT, MIN_LEVEL, MIN_SETTLE_MS,
-    Memory, Record, SETTLE_MAX_MS, SHUT_MAX_MS, admit, settled, settled_by, settled_within,
+    Memory, OlderOffer, Record, SETTLE_MAX_MS, SHUT_MAX_MS, admit, older_answers, resume_all_takes,
+    settled, settled_by, settled_within,
 };
 
 const GIB: u64 = 1 << 30;
@@ -171,6 +172,8 @@ fn c(key: &str, kind: Kind, last: Option<i64>) -> Ask {
         urgency: Urgency::His,
         kind,
         last,
+        back: false,
+        called: false,
     }
 }
 
@@ -366,4 +369,68 @@ fn the_start_record_alone_does_not_settle() {
     // The daemon's shorter ceiling (its tests) caps the start's wait too.
     assert!(settled_by(0, 1_000, Record::Start, 1_000));
     assert!(settled_by(0, 1_000, Record::None, 1_000));
+}
+
+#[test]
+fn resume_all_takes_the_rows_of_the_last_restart_and_the_older_ones_only_when_asked() {
+    // 01/12, 23:04: a Retomar todas put 31 rows of older restarts into the queue.
+    assert!(resume_all_takes(true, false));
+    assert!(!resume_all_takes(false, false));
+    assert!(resume_all_takes(false, true));
+    assert!(resume_all_takes(true, true));
+}
+
+#[test]
+fn a_note_brings_the_older_rows_only_while_they_are_the_rows_it_counted() {
+    let keys = |k: &[&str]| k.iter().map(|k| k.to_string()).collect::<Vec<_>>();
+    let offer = OlderOffer {
+        id: "1700000000000-1".into(),
+        profile: Some("estudio".into()),
+        keys: keys(&["a", "b"]),
+    };
+    assert!(older_answers(
+        Some(&offer),
+        "1700000000000-1",
+        Some("estudio"),
+        &keys(&["a", "b"])
+    ));
+    // A note of another life of argosd: the new one keeps no offer, or another.
+    assert!(!older_answers(
+        None,
+        "1700000000000-1",
+        Some("estudio"),
+        &keys(&["a", "b"])
+    ));
+    assert!(!older_answers(
+        Some(&offer),
+        "1700000000000-2",
+        Some("estudio"),
+        &keys(&["a", "b"])
+    ));
+    // Of another profile, or of all of them.
+    assert!(!older_answers(
+        Some(&offer),
+        "1700000000000-1",
+        Some("outro"),
+        &keys(&["a", "b"])
+    ));
+    assert!(!older_answers(
+        Some(&offer),
+        "1700000000000-1",
+        None,
+        &keys(&["a", "b"])
+    ));
+    // A row of this life closed since, or one of them opened or left the rail.
+    assert!(!older_answers(
+        Some(&offer),
+        "1700000000000-1",
+        Some("estudio"),
+        &keys(&["a", "b", "c"])
+    ));
+    assert!(!older_answers(
+        Some(&offer),
+        "1700000000000-1",
+        Some("estudio"),
+        &keys(&["a"])
+    ));
 }

@@ -32,6 +32,15 @@ pub fn may_reach(by_profile: &str, to_profile: &str) -> Result<(), &'static str>
     }
 }
 
+/// What waits for a row (`Mailbox::row_mail`): its messages, which wait for its return; its
+/// reminders already due; and the ones due later.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RowMail {
+    pub messages: u32,
+    pub due: u32,
+    pub later: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Letter {
     pub id: u64,
@@ -48,12 +57,29 @@ pub struct Letter {
     /// A reminder's folder: where a new session opens when its row is closed or gone by then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
+    /// The conversation in Claude Code's background the row's window was attached to when the
+    /// letter was kept for it (`accepts` with `forked`): it is typed only while the window is
+    /// still on that conversation, and held otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork: Option<String>,
+    /// The key of the row that sent it, read from the rail when it was kept: a letter that goes
+    /// back reaches that row, never one that took the same name since. None for a letter from
+    /// argos itself, or from before the key was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_key: Option<String>,
 }
 
 impl Letter {
     /// Whether it counts at `now`: a message at once, a reminder from its time.
     pub fn is_due(&self, now: i64) -> bool {
         self.due.is_none_or(|d| d <= now)
+    }
+
+    /// Whether it may be typed into a row that runs the conversation `current` now (None: not
+    /// known yet): a letter kept for a conversation in the background goes to that one only,
+    /// whether the row's window is attached to it or the row resumed it in its own window.
+    pub fn ready_for(&self, current: Option<&str>) -> bool {
+        self.fork.is_none() || self.fork.as_deref() == current
     }
 }
 
@@ -71,6 +97,23 @@ impl Mailbox {
     /// Keeps a message for `to`, after every one already waiting; its id.
     pub fn push(&mut self, to: &str, from: &str, text: &str, at: i64) -> Result<u64, &'static str> {
         self.keep(to, from, text, at, None, None)
+    }
+
+    /// Keeps a message for `to`, whose window is attached to the conversation `fork` in Claude
+    /// Code's background: typed only while it still is (`Letter::ready_for`); its id.
+    pub fn push_for_fork(
+        &mut self,
+        to: &str,
+        from: &str,
+        text: &str,
+        at: i64,
+        fork: &str,
+    ) -> Result<u64, &'static str> {
+        let id = self.keep(to, from, text, at, None, None)?;
+        if let Some(l) = self.letters.iter_mut().find(|l| l.id == id) {
+            l.fork = Some(fork.to_string());
+        }
+        Ok(id)
     }
 
     /// Keeps a reminder for `to`, due at `due`, with the folder a new session opens in when the
@@ -112,6 +155,8 @@ impl Mailbox {
             at,
             due,
             folder,
+            fork: None,
+            from_key: None,
         });
         Ok(self.next)
     }
@@ -129,6 +174,58 @@ impl Mailbox {
     /// the ones due go in the order they came.
     pub fn first_for(&self, to: &str, now: i64) -> Option<&Letter> {
         self.letters.iter().find(|l| l.to == to && l.is_due(now))
+    }
+
+    /// The oldest message for `to` that counts at `now` and may be typed into its window, which
+    /// is on the background conversation `fork` (None: on none): one held for a conversation the
+    /// window left does not hold the ones after it.
+    pub fn next_for(&self, to: &str, now: i64, fork: Option<&str>) -> Option<&Letter> {
+        self.letters
+            .iter()
+            .find(|l| l.to == to && l.is_due(now) && l.ready_for(fork))
+    }
+
+    /// Keeps the key of the row that sent the letter `id`. False when it is not waiting.
+    pub fn sign(&mut self, id: u64, key: &str) -> bool {
+        self.letters
+            .iter_mut()
+            .find(|l| l.id == id)
+            .map(|l| l.from_key = Some(key.to_string()))
+            .is_some()
+    }
+
+    /// The letters for `to` kept for a conversation the row no longer runs: it runs `current`
+    /// now. They can never reach their conversation, and leave the queue (`returned`). A row
+    /// whose conversation is not known yet strands none.
+    pub fn stranded(&self, to: &str, current: Option<&str>) -> Vec<&Letter> {
+        let Some(current) = current else {
+            return Vec::new();
+        };
+        self.letters
+            .iter()
+            .filter(|l| l.to == to && l.fork.as_deref().is_some_and(|f| f != current))
+            .collect()
+    }
+
+    /// How many messages for `to` count at `now` and may be typed with its window on `fork`.
+    pub fn count_ready(&self, to: &str, now: i64, fork: Option<&str>) -> usize {
+        self.letters
+            .iter()
+            .filter(|l| l.to == to && l.is_due(now) && l.ready_for(fork))
+            .count()
+    }
+
+    /// What waits for the row `to` at `now`, as taking it out of the queue of the waves says it.
+    pub fn row_mail(&self, to: &str, now: i64) -> RowMail {
+        let mut kept = RowMail::default();
+        for l in self.letters.iter().filter(|l| l.to == to) {
+            match l.due {
+                None => kept.messages += 1,
+                Some(due) if due <= now => kept.due += 1,
+                Some(_) => kept.later += 1,
+            }
+        }
+        kept
     }
 
     /// How many messages for `to` count at `now`: a reminder before its time is not one waiting.
@@ -171,6 +268,15 @@ impl Mailbox {
         self.letters.len() != before
     }
 
+    /// The messages kept for `to`, in their order; never a reminder.
+    pub fn messages_for(&self, to: &str) -> Vec<Letter> {
+        self.letters
+            .iter()
+            .filter(|l| l.to == to && l.due.is_none())
+            .cloned()
+            .collect()
+    }
+
     /// The row left the rail: its messages go with it; how many. A reminder stays: at its time it
     /// opens a new session in its folder.
     pub fn forget(&mut self, to: &str) -> usize {
@@ -196,14 +302,151 @@ pub fn kept(name: &str) -> String {
     )
 }
 
-/// What taking a row off the rail adds when messages waited for it: they leave with it.
-pub fn left_with(waiting: u32) -> Option<String> {
-    match waiting {
+/// What a SendMessage the plugin stopped answers the model when the row's conversation runs in
+/// Claude Code's background: kept, and typed into the row's window once it rests.
+pub fn kept_forked(name: &str) -> String {
+    format!(
+        "A conversa da sessão {name} está no fundo do Claude Code, e um SendMessage a ela fica \
+         retido. O Argos guardou o recado e o digita na janela dela quando ela estiver parada. Não \
+         mande de novo."
+    )
+}
+
+/// The row that sent a stranded letter, found by its key on the rail, in the profile of the row
+/// it was for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sender {
+    pub open: bool,
+    pub asleep: bool,
+}
+
+/// Where a stranded letter goes back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Back {
+    /// To the row that sent it: open, or asleep, which the letter wakes.
+    Sender,
+    /// To the profile's central, open.
+    Central,
+    /// Not yet: the profile's central is closed for now, so the letter stays in the queue and is
+    /// looked at again at the next Janus tick.
+    Later,
+    /// Nobody takes it: the log says so.
+    Nowhere,
+}
+
+/// The profile's central, as a stranded letter finds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Central {
+    Open,
+    /// On the rail and closed: its morning renewal, a wait for the hub after a restart. It comes
+    /// back on its own.
+    Closed,
+    /// The profile has no central.
+    Absent,
+}
+
+/// Where a stranded letter goes back: to its sender's own row (`sender`, by its key) when it is
+/// open or asleep; else to the profile's central when it is open, and later when it is only
+/// closed for now. A sender closed by him and not asleep has nothing to wake it, and a sender gone
+/// from the rail, or a letter with no key, never goes to a row that took the same name since.
+pub fn way_back(sender: Option<Sender>, central: Central) -> Back {
+    match sender {
+        Some(s) if s.open || s.asleep => Back::Sender,
+        _ => match central {
+            Central::Open => Back::Central,
+            Central::Closed => Back::Later,
+            Central::Absent => Back::Nowhere,
+        },
+    }
+}
+
+/// What ends a returned text cut to fit in a letter (`returned`, `returned_off_rail`).
+pub const RETURNED_CUT: &str = " […] (o texto passava do tamanho de um recado e foi cortado aqui)";
+
+/// `head` with `text` after it, as a letter that fits (`MAIL_MAX`): a text the head would push
+/// over is cut on a character boundary, and ends with `RETURNED_CUT`. Every way a letter goes
+/// back quotes its whole text inside a frame, and a letter the queue refuses reaches no one.
+fn quoted_to_fit(head: String, text: &str) -> String {
+    if head.len() + text.len() <= MAIL_MAX {
+        return head + text;
+    }
+    let mut end = MAIL_MAX
+        .saturating_sub(head.len() + RETURNED_CUT.len())
+        .min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{head}{}{RETURNED_CUT}", &text[..end])
+}
+
+/// What goes back, as a message from Argos, to the sender of a letter stranded for `to` (or to
+/// the central when the sender left the rail): it never reached the conversation it was kept for,
+/// and the sender was told not to send it again. It fits in a letter (`quoted_to_fit`).
+pub fn returned(from: &str, to: &str, text: &str) -> String {
+    quoted_to_fit(
+        format!(
+            "O recado de {from} para {to} não foi entregue: ele esperava a conversa de fundo \
+             dela, e ela acabou antes. Se ainda vale, mande de novo. O texto era: "
+        ),
+        text,
+    )
+}
+
+/// What goes back, as a message from Argos, to the sender of a message kept for `to` when that
+/// row left the rail before it woke (or to the central when the sender left it too): the sender
+/// was told not to send it again, so it never leaves in silence. It fits in a letter
+/// (`quoted_to_fit`).
+pub fn returned_off_rail(from: &str, to: &str, text: &str) -> String {
+    quoted_to_fit(
+        format!(
+            "O recado de {from} para {to} não foi entregue: a linha saiu do trilho antes de \
+             acordar. Se ainda vale, mande a outra sessão. O texto era: "
+        ),
+        text,
+    )
+}
+
+/// What taking a row off the rail adds when messages waited for it: the ones that went back, each
+/// to its sender or to the central (`returned_off_rail`), and the ones nobody on the rail could
+/// take, with who sent them (`lost`, one name per message): none leaves in silence (review of
+/// #286).
+pub fn left_with(waiting: u32, lost: &[String]) -> Option<String> {
+    let back = match waiting {
         0 => None,
-        1 => Some("1 recado que esperava por ela saiu com a linha.".into()),
+        1 => Some("1 recado que esperava por ela foi devolvido.".to_string()),
         n => Some(format!(
-            "{n} recados que esperavam por ela saíram com a linha."
+            "{n} recados que esperavam por ela foram devolvidos."
         )),
+    };
+    let gone = match lost.len() {
+        0 => None,
+        1 => Some(format!(
+            "1 recado de {} saiu sem volta: ninguém no trilho o recebe.",
+            senders(lost)
+        )),
+        n => Some(format!(
+            "{n} recados de {} saíram sem volta: ninguém no trilho os recebe.",
+            senders(lost)
+        )),
+    };
+    match (back, gone) {
+        (Some(b), Some(g)) => Some(format!("{b} {g}")),
+        (b, g) => b.or(g),
+    }
+}
+
+/// The senders' names, each once, in the order they came: "a", "a e b", "a, b e c".
+fn senders(names: &[String]) -> String {
+    let mut once: Vec<&str> = Vec::new();
+    for n in names {
+        if !once.contains(&n.as_str()) {
+            once.push(n);
+        }
+    }
+    match once.split_last() {
+        Some((last, [])) => last.to_string(),
+        Some((last, rest)) => format!("{} e {last}", rest.join(", ")),
+        None => String::new(),
     }
 }
 
@@ -220,11 +463,20 @@ pub fn wakes(asleep: bool, queued: bool, last_try: Option<i64>, now: i64, again:
 }
 
 /// Whether a message for a row goes into the queue: a row asleep or in the queue of the waves,
-/// or one that still has messages waiting (woken by the first, the next ones keep the order). A
-/// row awake with nothing waiting is reached by SendMessage, and a row closed by him, not asleep,
-/// has nothing to wake it.
-pub fn accepts(open: bool, asleep: bool, queued: bool, waiting: usize) -> Result<(), &'static str> {
-    if asleep || queued || waiting > 0 {
+/// one that still has messages waiting (woken by the first, the next ones keep the order), or one
+/// open whose window is attached to a conversation it sent into Claude Code's background
+/// (`forked`): that window keeps the row's name and an inbox no turn reads, so a SendMessage to the
+/// name is held there for good, and argosd types the message into the window instead. A row awake
+/// with nothing waiting is reached by SendMessage, and a row closed by him, not asleep, has nothing
+/// to wake it.
+pub fn accepts(
+    open: bool,
+    asleep: bool,
+    queued: bool,
+    waiting: usize,
+    forked: bool,
+) -> Result<(), &'static str> {
+    if asleep || queued || waiting > 0 || (open && forked) {
         Ok(())
     } else if open {
         Err(AWAKE)
@@ -457,6 +709,15 @@ pub fn way(on_rail: bool, open: bool, asleep: bool, queued: bool) -> Way {
         (true, false, true) => Way::Wake,
         _ => Way::Open,
     }
+}
+
+/// Whether a row's prompt takes a message or a reminder: at rest, with or without a command of
+/// his running behind it. The command runs on; the text typed now starts the next turn beside
+/// it, the box known empty as for anything argos types (a row that left a command running never
+/// came back to a rest with nothing behind it, and what waited for it waited for the command).
+pub fn at_rest(activity: Option<crate::janus::Activity>) -> bool {
+    use crate::janus::Activity;
+    matches!(activity, Some(Activity::Idle | Activity::Background))
 }
 
 /// Whether the row takes its next message now: at rest, and, after one was typed at

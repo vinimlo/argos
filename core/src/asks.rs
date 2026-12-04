@@ -33,6 +33,12 @@ const NOT_HIS: &[&str] = &[
     "<bash-input",
     "<bash-stdout",
     "<bash-stderr",
+    // Another session's or a subagent's message, as Claude Code hands it to the session.
+    "<agent-message",
+    // Claude Code's notices about other sessions (idle, delivery).
+    "[Cross-session ",
+    // What Claude Code types to go on when the plan's limit comes back.
+    "Your claude.ai usage limit has reset.",
 ];
 
 /// Whether a message in a session is his own typing: not empty, not another session's message,
@@ -42,8 +48,11 @@ pub fn is_his(text: &str) -> bool {
     if text.is_empty() || NOT_HIS.iter().any(|marker| text.starts_with(marker)) {
         return false;
     }
-    // A reminder a routine typed into the session.
+    // A reminder a routine typed into the session, or what the Argos kept and typed.
     if text.starts_with("Lembrete do agente (") || kept_by_the_argos(text) {
+        return false;
+    }
+    if is_kept_mark(text) || table_notice(text) {
         return false;
     }
     // What argosd itself typed.
@@ -91,9 +100,31 @@ fn kept_by_the_argos(text: &str) -> bool {
     let Some(end) = rest.find('>') else {
         return false;
     };
-    let inner = rest[end + 1..].trim_start();
-    inner.starts_with("Recado de ")
-        && first_chars(inner, PASTE_MARK_WITHIN).contains("guardado pelo Argos")
+    is_kept_mark(rest[end + 1..].trim_start())
+}
+
+/// A message or a reminder the Argos kept and typed (`mail::typed`, `mail::opening`): it opens
+/// with who it is from and says, near the start, that the Argos kept it.
+fn is_kept_mark(text: &str) -> bool {
+    (text.starts_with("Recado de ") || text.starts_with("Lembrete de "))
+        && first_chars(text, PASTE_MARK_WITHIN).contains("guardado pelo Argos")
+}
+
+/// The table's notice a watcher types into the central: `Mesa · N exceções desde HH:MM` from the
+/// duck-os, or `Vigia · …` from the Argos's own (`watch::notice_text`), one line per exception,
+/// and the closing line naming where the details are.
+fn table_notice(text: &str) -> bool {
+    let text = text.trim();
+    let first = text.lines().next().unwrap_or("");
+    let counted = ["Mesa · ", "Vigia · "].iter().any(|head| {
+        first.strip_prefix(head).is_some_and(|rest| {
+            let digits = rest.chars().take_while(char::is_ascii_digit).count();
+            digits > 0 && rest[digits..].starts_with(" exceç")
+        })
+    });
+    counted
+        && (text.ends_with("Detalhes em duck_fronts.")
+            || text.ends_with("Detalhes em argos_round."))
 }
 
 /// The id of an entry: 16 hex characters over the conversation, the instant and the whole text
@@ -387,9 +418,10 @@ pub fn first_paragraph(text: &str) -> String {
 }
 
 impl Book {
-    /// Puts back an entry as it was stored, answer included. False when the id is already there.
+    /// Puts back an entry as it was stored, answer included. False when the id is already there,
+    /// or when, by today's rule, it is not his: a store from before a rule keeps such entries.
     pub fn restore(&mut self, entry: Entry) -> bool {
-        if self.entries.iter().any(|e| e.id == entry.id) {
+        if !is_his(&entry.text) || self.entries.iter().any(|e| e.id == entry.id) {
             return false;
         }
         self.entries.push(entry);
@@ -999,6 +1031,8 @@ mod tests {
             at: 1_764_289_000,
             due: None,
             folder: None,
+            fork: None,
+            from_key: None,
         };
         let typed = crate::mail::typed(&letter);
         let inner = typed
@@ -1021,6 +1055,48 @@ mod tests {
         ));
         assert!(!is_his("\n Lembrete do agente (x): y"));
         assert!(is_his("Lembrete do agente sem parêntese é dele"));
+    }
+
+    #[test]
+    fn the_plumbing_between_sessions_is_not_his() {
+        for t in [
+            "<agent-message from=\"a0f\">\n[Subagent hand-back] The text below is invented.",
+            "[Cross-session idle notice] \"loja-inventada\", which you asked about, is idle now.",
+            "[Cross-session delivery notice] Your message to another session was held.",
+            "Lembrete de loja-inventada, guardado pelo Argos para agora: regar a horta",
+            "<pasted_content id=\"ab12\">\nLembrete de horta, guardado pelo Argos para agora: x",
+            "Mesa · 2 exceções desde 08:39\n- horta · parada há 5 min\nDetalhes em duck_fronts.",
+            "Mesa · 1 exceção desde 08:39\n- horta · x\nNotas: 1 resposta dele. Detalhes em duck_fronts.",
+            "Vigia · 3 exceções desde 04:30\n- horta · x\nDetalhes em argos_round.",
+            "/effort high",
+            "Your claude.ai usage limit has reset. Continue the task you were working on.",
+        ] {
+            assert!(!is_his(t), "{t}");
+        }
+        for t in [
+            "[Image #2] olha a horta inventada",
+            "Lembrete de amanhã: comprar sementes",
+            "Mesa · a minha mesa de trabalho\nDetalhes depois",
+            "Cross-session é o nome que eu dei",
+        ] {
+            assert!(is_his(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn a_stored_entry_that_is_not_his_stays_out_of_the_book() {
+        let mut b = Book::default();
+        let entry = Entry {
+            id: "0123456789abcdef".into(),
+            key: "k".into(),
+            conversation: "c".into(),
+            text: "<agent-message from=\"a1\">\n[Subagent hand-back] inventado".into(),
+            cut: false,
+            at: 100,
+            answer: None,
+        };
+        assert!(!b.restore(entry));
+        assert!(b.entries.is_empty());
     }
 
     #[test]
@@ -1320,6 +1396,23 @@ mod tests {
         assert!(v.items[2].lead.is_none() && v.items[2].waiting.is_some());
         assert_eq!(v.seen.len(), 1);
         assert_eq!(v.seen[0].question, "pergunta inventada e");
+    }
+
+    #[test]
+    fn the_same_words_asked_twice_with_different_answers_both_show() {
+        let mut b = Book::default();
+        b.ask("a", "ca", "sim", NOW - 5_000).unwrap();
+        b.answer("ca", "Resposta um.", NOW - 4_900).unwrap();
+        b.ask("a", "ca", "sim", NOW - 3_000).unwrap();
+        b.answer("ca", "Resposta dois.", NOW - 2_900).unwrap();
+        let v = volta(&b, &[volta_row("a", None)], NOW, 0);
+        let leads: Vec<&str> = v
+            .items
+            .iter()
+            .chain(&v.seen)
+            .filter_map(|i| i.lead.as_deref())
+            .collect();
+        assert_eq!(leads, ["Resposta dois.", "Resposta um."], "{v:?}");
     }
 
     #[test]

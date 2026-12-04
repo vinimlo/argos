@@ -19,10 +19,15 @@ pub enum Launch<'a> {
         name: &'a str,
         /// The first prompt, as the clock's reminder brings it.
         prompt: Option<&'a str>,
+        /// Born with no `-n` (`Record::auto_title`): Claude Code titles the conversation from the first
+        /// prompt, which it does only for a conversation with no name.
+        auto_title: bool,
     },
     Resume {
         claude_session_id: &'a str,
         name: &'a str,
+        /// Still waiting for its title: resumed with no `-n` too.
+        auto_title: bool,
     },
     /// A central, with its profile's own role (`papel_central`, slice 3 part C) or, with None,
     /// the role of today (`CENTRAL_ROLE` in the home).
@@ -205,6 +210,15 @@ pub fn claude_command(launch: &Launch, claude: &str) -> String {
     claude_command_in(launch, claude, &[])
 }
 
+/// ` -n <name>`, or nothing for a session that waits for the title Claude Code gives it.
+fn named(name: &str, auto_title: bool) -> String {
+    if auto_title {
+        String::new()
+    } else {
+        format!(" -n {}", quote(name))
+    }
+}
+
 /// The same, for a session that also works in `folders` (`extra_folders`): each goes in its own
 /// `--add-dir`, before the name, so the flag never takes the first prompt for a folder. A central
 /// works in its own folder only.
@@ -226,11 +240,12 @@ pub fn claude_command_in(launch: &Launch, claude: &str, folders: &[String]) -> S
             claude_session_id,
             name,
             prompt,
+            auto_title,
         } => {
             let born = format!(
-                "{prog} --session-id {} -n {}",
+                "{prog} --session-id {}{}",
                 quote(claude_session_id),
-                quote(name)
+                named(name, *auto_title)
             );
             match prompt {
                 Some(prompt) => format!("{born} -- {}", quote(prompt)),
@@ -240,11 +255,12 @@ pub fn claude_command_in(launch: &Launch, claude: &str, folders: &[String]) -> S
         Launch::Resume {
             claude_session_id,
             name,
+            auto_title,
         } => {
             format!(
-                "{prog} --resume {} -n {}",
+                "{prog} --resume {}{}",
                 quote(claude_session_id),
-                quote(name)
+                named(name, *auto_title)
             )
         }
         Launch::Central { role } => format!("{prog} {}", central_flags(*role)),
@@ -491,7 +507,8 @@ mod tests {
             claude_command(
                 &Launch::Resume {
                     claude_session_id: id,
-                    name: "forja-x"
+                    name: "forja-x",
+                    auto_title: false,
                 },
                 "claude"
             ),
@@ -549,10 +566,12 @@ mod tests {
                 claude_session_id: "id",
                 name: "n1",
                 prompt: None,
+                auto_title: false,
             },
             Launch::Resume {
                 claude_session_id: "id",
                 name: "n1",
+                auto_title: false,
             },
             Launch::Post {
                 name: "n1",
@@ -776,7 +795,8 @@ mod tests {
             claude_command_in(
                 &Launch::Resume {
                     claude_session_id: id,
-                    name: "dois"
+                    name: "dois",
+                    auto_title: false,
                 },
                 "claude",
                 &two[..1]
@@ -949,7 +969,8 @@ mod tests {
                 &Launch::Born {
                     claude_session_id: id,
                     name: "dois",
-                    prompt: None
+                    prompt: None,
+                    auto_title: false,
                 },
                 "claude",
                 &["/h/loja".to_string()]
@@ -961,11 +982,41 @@ mod tests {
                 &Launch::Born {
                     claude_session_id: id,
                     name: "lembrete",
-                    prompt: Some("-v")
+                    prompt: Some("-v"),
+                    auto_title: false,
                 },
                 "claude"
             ),
             format!("claude --session-id '{id}' -n 'lembrete' -- '-v'")
+        );
+    }
+
+    #[test]
+    fn a_session_that_waits_for_its_title_is_born_and_resumed_with_no_name() {
+        // Claude Code titles a conversation from its first prompt only when it has no name.
+        let id = "f2a9c4e7-1b3d-4f6e-9a8c-2d4b6f8e0a17";
+        assert_eq!(
+            claude_command(
+                &Launch::Born {
+                    claude_session_id: id,
+                    name: "loja",
+                    prompt: None,
+                    auto_title: true,
+                },
+                "claude"
+            ),
+            format!("claude --session-id '{id}'")
+        );
+        assert_eq!(
+            claude_command(
+                &Launch::Resume {
+                    claude_session_id: id,
+                    name: "loja",
+                    auto_title: true,
+                },
+                "claude"
+            ),
+            format!("claude --resume '{id}'")
         );
     }
 }

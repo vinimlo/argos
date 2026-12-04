@@ -13,7 +13,7 @@ use argos_core::proto::{FrontView, Message, Request};
 use argos_core::registry::Registry;
 use support::{
     Opts, TIMEOUT, TestClient, TestDaemon, alive, cli, comes_true_within, mcp_inside, mcp_result,
-    now_ms, reply_error, sent_to_background, stop_calls, view, write_janus,
+    now_ms, reply_error, resume_everything, sent_to_background, stop_calls, view, write_janus,
 };
 
 /// The real zsh: it gives its place to the command it runs, as with Claude Code, so a hang-up
@@ -218,7 +218,7 @@ fn nothing_reopens_during_a_drain() {
             .all(|v| !v.open)
     };
     std::thread::sleep(Duration::from_millis(500));
-    assert_eq!(reply_error(&c.request(Request::ResumeAll)), None);
+    assert_eq!(reply_error(&resume_everything(&mut c)), None);
     assert!(
         !comes_true_within(Duration::from_millis(1_500), || !closed(&d)),
         "a row opened during the drain"

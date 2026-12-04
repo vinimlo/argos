@@ -110,6 +110,13 @@ describe('the reading column', () => {
 		expect(columnContent('volta', session(), true, null, null)).toEqual({ kind: 'volta', profile: 'workspace' });
 	});
 
+	test('the Hoje carries no session either: the rail\'s profile, duck-os up or down', () => {
+		expect(columnContent('today', session(), true, null, 'oficina')).toEqual({ kind: 'today', profile: 'oficina' });
+		expect(columnContent('today', session(), false, null, 'oficina')).toEqual({ kind: 'today', profile: 'oficina' });
+		expect(columnContent('today', null, false, null, 'oficina')).toEqual({ kind: 'today', profile: 'oficina' });
+		expect(columnContent('today', session(), true, null, null)).toEqual({ kind: 'today', profile: 'workspace' });
+	});
+
 	test('a tab at a page of the duck-os frames that page, with the hash kept last', () => {
 		const tab = (path: string): ColumnDocument => ({ id: 1, path, title: null, moved: null });
 		expect(columnContent('document', session(), true, tab('http://localhost:3200/embed/today'))).toEqual(
@@ -175,13 +182,24 @@ describe('the reading column', () => {
 	// His call of 06/11: the Conversa left the switch, and nothing of the column reads the whole conversation.
 	// His call of 24/11: the Panorama joins, and Hoje and Quadro leave the switch for now.
 	// The livro de pedidos: the Volta comes right after the Panorama.
-	test('the switch is Panorama, Volta, Pendências and Terminal', () => {
+	// The Hoje took the Pendências' place (his "aprovado" of 01/12).
+	// The Hoje comes first (his "aprovado" of 01/12); each slice after it takes one of the three
+	// lenses it replaces off the switch.
+	// The Fila goes between the Pendências and the Terminal, as in the sample he approved on 01/12.
+	test('the switch is Hoje, Panorama, Volta, Pendências, Fila and Terminal', () => {
 		expect(LENSES).toEqual([
+			{ view: 'today', label: 'Hoje' },
 			{ view: 'panorama', label: 'Panorama' },
 			{ view: 'volta', label: 'Volta' },
 			{ view: 'reading', label: 'Pendências' },
+			{ view: 'queue', label: 'Fila' },
 			{ view: 'terminal', label: 'Terminal' }
 		]);
+	});
+
+	test('the Fila is the whole Mac, with no session and no duck-os', () => {
+		expect(columnContent('queue', session(), true, null, 'oficina')).toEqual({ kind: 'queue' });
+		expect(columnContent('queue', null, false, null, null)).toEqual({ kind: 'queue' });
 	});
 
 	test('the Terminal shows the shell, with the duck-os down or not', () => {

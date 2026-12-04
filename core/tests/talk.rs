@@ -5,13 +5,15 @@
 
 use std::collections::BTreeMap;
 
+use argos_core::janus::Activity;
 use argos_core::talk::{
     Book, CAP_CONVERSATION, CAP_OPEN, CAP_PAIR, CENTRAL_ONLY, CENTRAL_ONLY_DECIDE, CLIENT,
     CLIENT_CLOSE, CLIENT_PASS, CLOSED, CLOSED_DECIDE, CLOSED_REVIEW, CONVERSATION_DAY_CAP,
     DIRECTION, Exit, KEEP_CLOSED, NOT_PARTICIPANT, NOT_PARTICIPANT_CLOSE, PAIR_DAY_CAP, PRIVATE,
     PRIVATE_REASON, PRIVATE_UNREADABLE, PROFILE, Passee, Route, Row, Seat, Who, Why, World,
-    carries, flat, of_client, seat, stems, talks_to, typed,
+    carries, flat, of_client, own_private_file, own_private_missing, seat, stems, talks_to, typed,
 };
+use argos_core::talk::{Door, Hold, Wait, at_rest, hold, wait_words, whom};
 
 /// A day at midnight UTC, his offset 0 in these tests.
 const T: i64 = 1_800_057_600;
@@ -29,7 +31,12 @@ struct Env {
     casa_to: Vec<String>,
     loja_to: Vec<String>,
     private: Vec<String>,
+    /// The caller's profile's own list; None when its file is absent.
+    own: Option<Vec<String>>,
 }
+
+/// Where the caller's own list lives in these tests.
+const OWN_PATH: &str = "/h/.argos/privado/casa.txt";
 
 impl Env {
     fn new() -> Env {
@@ -38,6 +45,7 @@ impl Env {
             casa_to: vec!["loja".into()],
             loja_to: vec!["casa".into()],
             private: stems("salário\n"),
+            own: Some(stems("salário\n")),
         }
     }
 
@@ -49,6 +57,8 @@ impl Env {
                 &self.loja_to
             },
             private: &self.private,
+            own_private: self.own.as_deref(),
+            own_private_path: OWN_PATH,
             labels: &self.labels,
             now,
             offset: 0,
@@ -216,6 +226,186 @@ fn a_session_of_a_client_never_talks() {
     let r = book.open(&who, &env.world("casa", T), "loja", "ideia", "A", "B");
     assert_eq!(r.unwrap_err(), CLIENT);
     assert_eq!(book.events[0].rule.as_deref(), Some("client"));
+}
+
+fn client_central<'a>(profile: &'a str, key: &'a str) -> Who<'a> {
+    Who {
+        of_client: true,
+        ..central(profile, key)
+    }
+}
+
+/// A conversation loja's central opened toward casa: casa's side is its central's.
+fn from_loja(env: &Env, book: &mut Book) -> String {
+    book.open(
+        &central("loja", "l1"),
+        &env.world("loja", T),
+        "casa",
+        "aviso",
+        "Reinstalação",
+        "O app reinstala ao meio-dia.",
+    )
+    .unwrap();
+    book.conversations.last().unwrap().id.clone()
+}
+
+#[test]
+fn a_client_folders_central_talks_with_the_profiles_its_own_declares() {
+    let env = Env::new();
+    let mut book = Book::default();
+    let cw = env.world("casa", T);
+    let who = client_central("casa", "c1");
+    book.open(&who, &cw, "loja", "pergunta", "O deploy", "Como faz?")
+        .unwrap();
+    assert_eq!(book.messages[0].exit, Exit::Own);
+    let c = from_loja(&env, &mut book);
+    book.reply(&who, &cw, &c, "Ciente, nada aberto aqui.")
+        .unwrap();
+    book.decide(&who, &cw, &c, "encerrar", None, Some("Resolvido."))
+        .unwrap();
+    assert!(book.events.iter().all(|e| e.why != Why::Refused));
+}
+
+#[test]
+fn a_client_folders_central_talks_with_no_profile_its_own_leaves_out() {
+    // Mutation: the central passes whatever its stamp says -> the reply leaves (red).
+    let mut env = Env::new();
+    let mut book = Book::default();
+    let c = from_loja(&env, &mut book);
+    env.casa_to = vec!["outro".into()];
+    let cw = env.world("casa", T);
+    let who = client_central("casa", "c1");
+    assert_eq!(book.reply(&who, &cw, &c, "Ciente.").unwrap_err(), CLIENT);
+    let close = book.decide(&who, &cw, &c, "encerrar", None, Some("Fim."));
+    assert_eq!(close.unwrap_err(), CLIENT_CLOSE);
+    assert_eq!(book.messages.len(), 1);
+    assert!(book.conversations[0].closed.is_none());
+}
+
+#[test]
+fn any_other_session_of_a_client_folder_stays_refused_toward_a_declared_profile() {
+    let env = Env::new();
+    let mut book = Book::default();
+    let (c, _) = opened_and_released(&env, &mut book);
+    let mut who = session("casa", "c2");
+    who.of_client = true;
+    let cw = env.world("casa", T);
+    let r = book.open(&who, &cw, "loja", "ideia", "A", "B");
+    assert_eq!(r.unwrap_err(), CLIENT);
+    // The session that speaks for casa's side, now in a client folder: its reply never leaves.
+    assert_eq!(book.reply(&who, &cw, &c, "x").unwrap_err(), CLIENT);
+    assert_eq!(book.messages.len(), 1);
+}
+
+#[test]
+fn a_client_folders_central_sends_nothing_without_its_own_list() {
+    // Its own message has no second look: its profile's list is the only check on the way out, so
+    // with none (absent or empty) nothing leaves, and the refusal says where the list goes.
+    // A list of comments only is empty, though a line starts with an invisible character (a
+    // byte-order mark, as some editors write it, or a zero-width space).
+    let comments = stems("\u{feff}# só comentário\n\u{200b}# outro\n \u{2060}#\n");
+    assert!(comments.is_empty(), "{comments:?}");
+    for own in [None, Some(Vec::new()), Some(comments)] {
+        let mut env = Env::new();
+        let mut book = Book::default();
+        let c = from_loja(&env, &mut book);
+        env.own = own;
+        let cw = env.world("casa", T);
+        let who = client_central("casa", "c1");
+        let missing = own_private_missing(OWN_PATH);
+        assert!(missing.contains(OWN_PATH));
+        let open = book.open(&who, &cw, "loja", "pergunta", "O deploy", "Oi");
+        assert_eq!(open.unwrap_err(), missing);
+        assert_eq!(book.reply(&who, &cw, &c, "Ciente.").unwrap_err(), missing);
+        let close = book.decide(&who, &cw, &c, "encerrar", None, Some("Fim."));
+        assert_eq!(close.unwrap_err(), missing);
+        assert_eq!(book.messages.len(), 1);
+        let rules: Vec<_> = book
+            .events
+            .iter()
+            .filter_map(|e| e.rule.as_deref())
+            .collect();
+        assert_eq!(rules, ["private_list"; 3]);
+    }
+}
+
+#[test]
+fn a_term_of_the_private_list_from_a_client_folders_central_is_refused() {
+    let env = Env::new();
+    let mut book = Book::default();
+    let c = from_loja(&env, &mut book);
+    let cw = env.world("casa", T);
+    let who = client_central("casa", "c1");
+    let open = book.open(
+        &who,
+        &cw,
+        "loja",
+        "pergunta",
+        "O deploy",
+        "o salário do mês",
+    );
+    assert_eq!(open.unwrap_err(), PRIVATE);
+    assert_eq!(
+        book.reply(&who, &cw, &c, "Salário ok.").unwrap_err(),
+        PRIVATE
+    );
+    let close = book.decide(&who, &cw, &c, "encerrar", None, Some("o salário"));
+    assert_eq!(close.unwrap_err(), PRIVATE_REASON);
+    assert_eq!(book.messages.len(), 1);
+}
+
+#[test]
+fn a_central_outside_a_client_folder_needs_no_list_of_its_own() {
+    let mut env = Env::new();
+    env.own = None;
+    let mut book = Book::default();
+    let cw = env.world("casa", T);
+    assert!(
+        book.open(&central("casa", "c1"), &cw, "loja", "ideia", "A", "B")
+            .is_ok()
+    );
+}
+
+#[test]
+fn a_client_folders_central_still_passes_to_no_client_row() {
+    let env = Env::new();
+    let mut book = Book::default();
+    let c = from_loja(&env, &mut book);
+    let mut row = passee("c2", "casa");
+    row.of_client = true;
+    let who = client_central("casa", "c1");
+    let r = book.decide(&who, &env.world("casa", T), &c, "passar", Some(&row), None);
+    assert_eq!(r.unwrap_err(), CLIENT_PASS);
+}
+
+#[test]
+fn a_comment_starting_with_an_invisible_character_is_still_a_comment() {
+    // The byte-order mark some editors write, the zero-width space, non-joiner and joiner, and
+    // the word joiner: none is white space, so a plain trim leaves them before the `#`.
+    for invisible in ['\u{feff}', '\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}'] {
+        let list = stems(&format!("{invisible}# um comentário\n{invisible}  \n"));
+        assert!(list.is_empty(), "{:?}: {list:?}", invisible as u32);
+        // A term behind one is still the term.
+        let term = stems(&format!("{invisible}termo\n"));
+        assert_eq!(term, ["termo"], "{:?}", invisible as u32);
+    }
+}
+
+#[test]
+fn a_profiles_own_list_is_named_by_a_plain_id_only() {
+    assert_eq!(
+        own_private_file("casa").as_deref(),
+        Some("privado/casa.txt")
+    );
+    assert_eq!(
+        own_private_file("casa-2_b").as_deref(),
+        Some("privado/casa-2_b.txt")
+    );
+    for bad in [
+        "", ".", "..", "../x", "a/b", "a\\b", ".oculto", "Casa", "casa ",
+    ] {
+        assert_eq!(own_private_file(bad), None, "{bad:?}");
+    }
 }
 
 #[test]
@@ -502,10 +692,10 @@ fn closing_ends_the_talk_and_a_sessions_reason_does_not_cross() {
     assert_eq!(twice.unwrap_err(), CLOSED_DECIDE);
     // The closing session's side reads its reason; the other side reads only that it ended.
     assert!(
-        book.mine(&session("casa", "c2"), &env.labels)
+        book.mine(&session("casa", "c2"), &env.labels, &BTreeMap::new(), 0)
             .contains("motivo: resolvido no PR")
     );
-    let theirs = book.mine(&session("loja", "l2"), &env.labels);
+    let theirs = book.mine(&session("loja", "l2"), &env.labels, &BTreeMap::new(), 0);
     assert!(theirs.contains("encerrada") && !theirs.contains("resolvido no PR"));
 }
 
@@ -540,7 +730,7 @@ fn a_centrals_close_reason_crosses_and_a_closed_talks_review_is_refused() {
     let r = book.review(&central("casa", "c1"), &w, &m, "liberar", None);
     assert_eq!(r.unwrap_err(), CLOSED_REVIEW);
     assert!(
-        book.mine(&session("loja", "l2"), &env.labels)
+        book.mine(&session("loja", "l2"), &env.labels, &BTreeMap::new(), 0)
             .contains("motivo: fora de hora")
     );
 }
@@ -715,14 +905,14 @@ fn mine_shows_a_session_only_what_reached_it() {
     book.reply(&session("loja", "l2"), &lw, &c, "resposta guardada")
         .unwrap();
     // Not released yet: casa's session does not see it.
-    let casa = book.mine(&session("casa", "c2"), &env.labels);
+    let casa = book.mine(&session("casa", "c2"), &env.labels, &BTreeMap::new(), 0);
     assert!(casa.contains(&format!("conversa {c}")) && casa.contains("com Loja"));
     assert!(casa.contains("O passo de testes") && !casa.contains("resposta guardada"));
-    let l2 = book.mine(&session("loja", "l2"), &env.labels);
+    let l2 = book.mine(&session("loja", "l2"), &env.labels, &BTreeMap::new(), 0);
     assert!(l2.contains("O passo de testes") && l2.contains("resposta guardada"));
     assert!(l2.contains("aguardando saída"));
     assert!(
-        book.mine(&session("loja", "l9"), &env.labels)
+        book.mine(&session("loja", "l9"), &env.labels, &BTreeMap::new(), 0)
             .contains("Nenhuma conversa")
     );
     // Delivered to whoever speaks for the other side: "entregue".
@@ -735,7 +925,7 @@ fn mine_shows_a_session_only_what_reached_it() {
     assert!(book.delivered(handoff));
     assert!(!book.delivered(handoff));
     assert!(
-        book.mine(&session("casa", "c2"), &env.labels)
+        book.mine(&session("casa", "c2"), &env.labels, &BTreeMap::new(), 0)
             .contains("[entregue]")
     );
 }
@@ -996,57 +1186,66 @@ fn a_passed_talk_reads_passada_to_its_writer() {
         None,
     )
     .unwrap();
-    let mine = book.mine(&session("casa", "c2"), &env.labels);
+    let mine = book.mine(&session("casa", "c2"), &env.labels, &BTreeMap::new(), 0);
     assert!(mine.contains("· passada"), "{mine}");
 }
 
 #[test]
 fn a_rows_seat_says_when_a_text_is_typed() {
-    let row = |open, asleep, queued, paused, ready, waits_on_him| Row {
+    let row = |open, asleep, queued, paused, ready: bool, waits_on_him| Row {
         open,
         asleep,
         queued,
         paused,
-        ready,
+        activity: Some(if ready {
+            Activity::Idle
+        } else {
+            Activity::Working
+        }),
         waits_on_him,
+        ..resting()
     };
-    assert_eq!(seat(None, true), Seat::Gone);
+    assert_eq!(seat(None, true, T), Seat::Gone);
     assert_eq!(
-        seat(Some(&row(true, false, false, false, true, false)), true),
+        seat(Some(&row(true, false, false, false, true, false)), true, T),
         Seat::Ready
     );
     assert_eq!(
-        seat(Some(&row(true, false, false, false, false, false)), true),
+        seat(Some(&row(true, false, false, false, false, false)), true, T),
         Seat::Busy
     );
     // A session that waits on him keeps its turn for his answer; a central gets hers.
     assert_eq!(
-        seat(Some(&row(true, false, false, false, true, true)), true),
+        seat(Some(&row(true, false, false, false, true, true)), true, T),
         Seat::Busy
     );
     assert_eq!(
-        seat(Some(&row(true, false, false, false, true, true)), false),
+        seat(Some(&row(true, false, false, false, true, true)), false, T),
         Seat::Ready
     );
     // A paused row comes back with the resume: it waits, never handed back to its central.
     assert_eq!(
-        seat(Some(&row(false, false, false, true, false, false)), true),
+        seat(Some(&row(false, false, false, true, false, false)), true, T),
         Seat::Busy
     );
     assert_eq!(
-        seat(Some(&row(true, false, false, true, true, false)), true),
+        seat(Some(&row(true, false, false, true, true, false)), true, T),
         Seat::Busy
     );
     assert_eq!(
-        seat(Some(&row(false, true, false, false, false, false)), true),
+        seat(Some(&row(false, true, false, false, false, false)), true, T),
         Seat::Asleep
     );
     assert_eq!(
-        seat(Some(&row(false, false, true, false, false, false)), true),
+        seat(Some(&row(false, false, true, false, false, false)), true, T),
         Seat::Asleep
     );
     assert_eq!(
-        seat(Some(&row(false, false, false, false, false, false)), true),
+        seat(
+            Some(&row(false, false, false, false, false, false)),
+            true,
+            T
+        ),
         Seat::Gone
     );
 }
@@ -1085,4 +1284,294 @@ fn a_book_started_after_a_bad_file_never_reuses_an_old_id() {
     .unwrap();
     assert_eq!(book.conversations[0].id, format!("c{}", T + 1));
     assert!(PRIVATE_UNREADABLE.contains("lista privada"));
+}
+
+/// An open row of argosd's, at rest since ten minutes before `T`, nothing typed into it yet.
+fn resting() -> Row {
+    Row {
+        open: true,
+        asleep: false,
+        queued: false,
+        paused: false,
+        live: true,
+        activity: Some(Activity::Idle),
+        since: Some(T - 600),
+        last: None,
+        typed_now: false,
+        waits_on_him: false,
+    }
+}
+
+#[test]
+fn a_row_with_a_command_running_behind_it_takes_a_text() {
+    // A central that left a command running never came back to a rest with nothing behind it,
+    // and what was on its way to her waited all afternoon. Her prompt is free: she takes it, the
+    // box known empty as for any text argos types.
+    assert!(at_rest(Some(Activity::Idle)));
+    assert!(at_rest(Some(Activity::Background)));
+    for busy in [
+        Activity::Working,
+        Activity::Waiting,
+        Activity::Starting,
+        Activity::Unknown,
+    ] {
+        assert!(!at_rest(Some(busy)), "{busy:?}");
+        let row = Row {
+            activity: Some(busy),
+            ..resting()
+        };
+        assert_eq!(seat(Some(&row), false, T), Seat::Busy, "{busy:?}");
+    }
+    assert!(!at_rest(None));
+    let behind = Row {
+        activity: Some(Activity::Background),
+        ..resting()
+    };
+    assert_eq!(seat(Some(&behind), false, T), Seat::Ready);
+    assert_eq!(seat(Some(&behind), true, T), Seat::Ready);
+    // One text a turn still: typed ten seconds ago, in the rest that began before it, it waits...
+    let typed = Row {
+        last: Some(T - 10),
+        ..behind
+    };
+    assert_eq!(seat(Some(&typed), false, T), Seat::Busy);
+    // ...until the turn that text started is over.
+    let over = Row {
+        since: Some(T - 5),
+        ..typed
+    };
+    assert_eq!(seat(Some(&over), false, T), Seat::Ready);
+    // Nothing typed twice at one tick, nor into a row whose Claude Code is not running.
+    let now = Row {
+        typed_now: true,
+        ..behind
+    };
+    assert_eq!(seat(Some(&now), false, T), Seat::Busy);
+    let dead = Row {
+        live: false,
+        ..behind
+    };
+    assert_eq!(seat(Some(&dead), false, T), Seat::Busy);
+}
+
+#[test]
+fn a_waiting_delivery_says_what_holds_it() {
+    let at = |activity| Row {
+        activity,
+        since: Some(T - 3600),
+        ..resting()
+    };
+    // Ready: nothing holds it.
+    assert_eq!(hold(Some(&resting()), false, T), None);
+    assert_eq!(hold(None, false, T), Some(Hold::NoCentral));
+    assert_eq!(
+        hold(Some(&at(Some(Activity::Working))), false, T),
+        Some(Hold::Working(Some(T - 3600)))
+    );
+    assert_eq!(
+        hold(Some(&at(Some(Activity::Waiting))), false, T),
+        Some(Hold::AsksHim(Some(T - 3600)))
+    );
+    // A session that waits on him keeps its turn; a central does not.
+    let his = Row {
+        waits_on_him: true,
+        ..at(Some(Activity::Idle))
+    };
+    assert_eq!(
+        hold(Some(&his), true, T),
+        Some(Hold::AsksHim(Some(T - 3600)))
+    );
+    assert_eq!(hold(Some(&his), false, T), None);
+    for opening in [Some(Activity::Starting), Some(Activity::Unknown), None] {
+        assert_eq!(hold(Some(&at(opening)), false, T), Some(Hold::Opening));
+    }
+    let dead = Row {
+        live: false,
+        ..resting()
+    };
+    assert_eq!(hold(Some(&dead), false, T), Some(Hold::Opening));
+    let paused = Row {
+        paused: true,
+        ..resting()
+    };
+    assert_eq!(hold(Some(&paused), true, T), Some(Hold::Paused));
+    let asleep = Row {
+        open: false,
+        asleep: true,
+        ..resting()
+    };
+    assert_eq!(hold(Some(&asleep), true, T), Some(Hold::Waking));
+    // A closed central that does not sleep: none is open.
+    let closed = Row {
+        open: false,
+        ..resting()
+    };
+    assert_eq!(hold(Some(&closed), false, T), Some(Hold::NoCentral));
+    let typed = Row {
+        last: Some(T - 10),
+        ..resting()
+    };
+    assert_eq!(hold(Some(&typed), false, T), Some(Hold::Turn(T - 10)));
+    let now = Row {
+        typed_now: true,
+        ..resting()
+    };
+    assert_eq!(hold(Some(&now), false, T), Some(Hold::Turn(T)));
+}
+
+#[test]
+fn the_words_of_a_wait_name_the_row_and_his_hour() {
+    let words = |hold| {
+        wait_words(
+            &Wait {
+                hold,
+                whom: "central de Loja".into(),
+            },
+            -3 * 3600,
+        )
+    };
+    // T is midnight UTC: 21:00 on his clock, three hours behind.
+    assert_eq!(
+        words(Hold::NoCentral),
+        "nenhuma central de Loja está aberta"
+    );
+    assert_eq!(
+        words(Hold::Working(Some(T))),
+        "a central de Loja está trabalhando desde 21:00"
+    );
+    assert_eq!(
+        words(Hold::Working(None)),
+        "a central de Loja está trabalhando"
+    );
+    assert_eq!(
+        words(Hold::AsksHim(Some(T + 120))),
+        "a central de Loja espera por ele desde 21:02"
+    );
+    assert_eq!(
+        words(Hold::Opening),
+        "a central de Loja está abrindo, ou nada diz o que ela faz"
+    );
+    assert_eq!(
+        words(Hold::Paused),
+        "a central de Loja está pausada até o Retomar"
+    );
+    assert_eq!(
+        words(Hold::Waking),
+        "a central de Loja dorme e volta pela fila das ondas"
+    );
+    assert_eq!(
+        words(Hold::Turn(T)),
+        "a central de Loja recebeu um texto do Argos às 21:00, e o turno dele não acabou"
+    );
+    assert_eq!(
+        words(Hold::Draft { background: None }),
+        "a caixa de entrada da central de Loja não está sabidamente vazia"
+    );
+    assert_eq!(
+        words(Hold::Draft {
+            background: Some(T - 1800)
+        }),
+        "a central de Loja tem um comando em segundo plano desde 20:30, e a caixa de entrada dela \
+         não está sabidamente vazia"
+    );
+}
+
+#[test]
+fn the_writer_reads_why_its_message_waits() {
+    let env = Env::new();
+    let mut book = Book::default();
+    opened_and_released(&env, &mut book);
+    let arrival = book
+        .deliveries
+        .iter()
+        .find(|d| d.door == Door::Arrival)
+        .unwrap()
+        .clone();
+    let writer = session("casa", "c2");
+    // No tick has looked at it yet: it left.
+    let mine = book.mine(&writer, &env.labels, &BTreeMap::new(), 0);
+    assert!(mine.contains("· com Loja · saiu"), "{mine}");
+    assert!(mine.contains("- você [saiu]:"), "{mine}");
+    // A tick found the other central at work.
+    let waits = BTreeMap::from([(
+        arrival.id,
+        Wait {
+            hold: Hold::Working(Some(T - 3600)),
+            whom: "central de Loja".into(),
+        },
+    )]);
+    let mine = book.mine(&writer, &env.labels, &waits, 0);
+    assert!(
+        mine.contains("· com Loja · esperando: a central de Loja está trabalhando desde 23:00"),
+        "{mine}"
+    );
+    assert!(
+        mine.contains("- você [esperando: a central de Loja está trabalhando desde 23:00]:"),
+        "{mine}"
+    );
+    // Typed: delivered, whatever a wait of before said.
+    book.delivered(arrival.id);
+    let mine = book.mine(&writer, &env.labels, &waits, 0);
+    assert!(mine.contains("- você [entregue]:"), "{mine}");
+}
+
+#[test]
+fn a_message_waiting_for_its_own_centrals_review_says_why_too() {
+    let env = Env::new();
+    let mut book = Book::default();
+    let writer = session("casa", "c2");
+    book.open(
+        &writer,
+        &env.world("casa", T),
+        "loja",
+        "ideia",
+        "Um nome",
+        "Um texto inventado.",
+    )
+    .unwrap();
+    let review = book
+        .deliveries
+        .iter()
+        .find(|d| d.door == Door::Review)
+        .unwrap()
+        .clone();
+    let waits = BTreeMap::from([(
+        review.id,
+        Wait {
+            hold: Hold::Draft {
+                background: Some(T - 600),
+            },
+            whom: "central de Casa".into(),
+        },
+    )]);
+    let mine = book.mine(&writer, &env.labels, &waits, 0);
+    assert!(
+        mine.contains(
+            "- você [aguardando saída, esperando: a central de Casa tem um comando em segundo \
+             plano desde 23:50, e a caixa de entrada dela não está sabidamente vazia]:"
+        ),
+        "{mine}"
+    );
+}
+
+#[test]
+fn a_wait_names_the_profile_never_the_rows_name() {
+    let env = Env::new();
+    let mut book = Book::default();
+    let (c, _) = opened_and_released(&env, &mut book);
+    let arrival = book.deliveries.last().unwrap().clone();
+    assert_eq!(whom(&env.labels, &arrival), "central de Loja");
+    book.decide(
+        &central("loja", "l1"),
+        &env.world("loja", T),
+        &c,
+        "passar",
+        Some(&passee("atende-cliente-x", "loja")),
+        None,
+    )
+    .unwrap();
+    let handoff = book.deliveries.last().unwrap().clone();
+    assert_eq!(handoff.session.as_deref(), Some("atende-cliente-x"));
+    // A session's name may be a client's, and the writer is of another profile.
+    assert_eq!(whom(&env.labels, &handoff), "sessão de Loja");
 }

@@ -1,9 +1,9 @@
-import type { SessionView } from './types';
+import type { Group, SessionView } from './types';
 
 export interface PostView { name: string; label: string; role: string; holder: string | null; tasks: string[] }
 export interface SectorView { id: string; label: string; sessions: number; waiting: number; stuck: number; to_hire: number; posts: PostView[] }
 export interface CompanyView { sectors: SectorView[]; services: PostView[]; bench: string[]; waiting: string[]; stuck: string[]; done: string[] }
-export interface RailGroup { label: string; count: string; rows: SessionView[] }
+export interface RailGroup { label: string; count: string; rows: SessionView[]; /** A group of folders (`groupRail`): its header has the "+" and the menu. */ group?: Group }
 
 /** Central keeps its plate. Each other row appears once, in its original rail order within a group. */
 export function railGroups(rows: SessionView[], company: CompanyView | null): RailGroup[] {
@@ -20,7 +20,10 @@ export function railGroups(rows: SessionView[], company: CompanyView | null): Ra
 		`${s.sessions} ${s.sessions === 1 ? 'sessão' : 'sessões'} · ${s.waiting} esperando você`));
 	if (company.services.length) groups.push(group('Serviços', company.services));
 	const loose = rest.filter(r => !taken.has(r.key));
-	const closed = loose.filter(r => !r.open);
+	// An asleep row is not open, but no one closed it: it wakes by itself, so it is not "Fechadas".
+	const asleep = loose.filter(r => !r.open && r.asleep);
+	if (asleep.length) groups.push({ label: 'Dormindo', count: '', rows: asleep });
+	const closed = loose.filter(r => !r.open && !r.asleep);
 	if (closed.length) groups.push({ label: 'Fechadas', count: '', rows: closed });
 	groups.push({ label: 'Bancada', count: '', rows: loose.filter(r => r.open) });
 	return groups;

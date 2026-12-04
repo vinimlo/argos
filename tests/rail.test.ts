@@ -8,6 +8,9 @@ import {
 	HOST_LABEL,
 	afterDismiss,
 	dismissNote,
+	OLDER_CONFIRM_MS,
+	olderAnswer,
+	olderNote,
 	resumableCount,
 	byBirth,
 	centralAction,
@@ -573,11 +576,40 @@ describe('what Tirar do trilho does with what argosd answered', () => {
 	// The plan's phrase, as argosd sends it.
 	const RUNNING = 'O terminal desta sessão está rodando um comando.';
 
-	test('the rail says exactly what left; zero or an older daemon stays quiet', () => {
-		expect(dismissNote(2)).toBe('2 recados que esperavam por ela saíram com a linha.');
-		expect(dismissNote(1)).toBe('1 recado que esperava por ela saiu com a linha.');
+	test('the rail says the messages that went back; zero or an older daemon stays quiet', () => {
+		expect(dismissNote(2)).toBe('2 recados que esperavam por ela foram devolvidos.');
+		expect(dismissNote(1)).toBe('1 recado que esperava por ela foi devolvido.');
 		expect(dismissNote(0)).toBeNull();
 		expect(dismissNote(undefined)).toBeNull();
+	});
+
+	test('Retomar todas says how many rows the last restart did not close it left out; none, or an older daemon, stays quiet', () => {
+		// Review of #282: rows closed in this life are counted too, and the last restart never closed them.
+		expect(olderNote(31)).toBe('31 sessões que o último reinício não fechou ficaram de fora. Retomar todas de novo traz também essas.');
+		expect(olderNote(1)).toBe('1 sessão que o último reinício não fechou ficou de fora. Retomar todas de novo a traz também.');
+		expect(olderNote(0)).toBeNull();
+		expect(olderNote(undefined)).toBeNull();
+	});
+
+	test('only a second Retomar todas while its note is on the rail answers it, with the offer argosd gave', () => {
+		// 01/12, 23:04: 31 rows of older restarts came with one click. A double click, the second
+		// landing as the note appears, is no answer to it; argosd decides whether the offer still holds.
+		const note = { key: null, text: 'x', older: { profile: 'workspace', at: 10_000, offer: '1700000000000-1' } };
+		expect(olderAnswer(note, 'workspace', 10_000 + OLDER_CONFIRM_MS)).toBe('1700000000000-1');
+		expect(olderAnswer(note, 'workspace', 10_000 + OLDER_CONFIRM_MS - 1)).toBeNull();
+		expect(olderAnswer(note, 'estudio', 10_000 + OLDER_CONFIRM_MS)).toBeNull();
+		expect(olderAnswer({ key: null, text: 'x' }, 'workspace', 99_999)).toBeNull();
+		expect(olderAnswer(null, 'workspace', 99_999)).toBeNull();
+	});
+
+	test('the rail says the messages nobody took back, with who sent them, as argosd end does', () => {
+		// Review of #286: one with no sender on the rail and no central open left in silence.
+		expect(dismissNote(0, ['obra'])).toBe('1 recado de obra saiu sem volta: ninguém no trilho o recebe.');
+		expect(dismissNote(2, ['obra', 'horta', 'obra'])).toBe(
+			'2 recados que esperavam por ela foram devolvidos. 3 recados de obra e horta saíram sem volta: ninguém no trilho os recebe.'
+		);
+		expect(dismissNote(0, ['a', 'b', 'c'])).toBe('3 recados de a, b e c saíram sem volta: ninguém no trilho os recebe.');
+		expect(dismissNote(1, [])).toBe('1 recado que esperava por ela foi devolvido.');
 	});
 
 	test('a row whose terminal runs a command asks him first', () => {

@@ -16,6 +16,7 @@ use argos_core::morning;
 use argos_core::pending::{self, Item, Kind};
 use argos_core::profile::{PendingSource, ProfileTable};
 use argos_core::proto::{SessionView, TalkCall};
+use argos_core::queue;
 use argos_core::round;
 use serde_json::{Value, json};
 
@@ -37,7 +38,10 @@ a pergunta ou a permissão que ela espera.
 - argos_open(name, folder, prompt): abre uma sessão nova numa pasta do seu perfil, com o pedido inicial no \
 argumento. O nome segue ^[a-z0-9-]{1,40}$, e free_name=true põe um número se ele já estiver em uso. Para \
 retomar uma conversa, passe resume com o id dela no lugar do prompt; se ela estiver aberta fora do Argos (no \
-fundo do Claude Code ou em outro terminal), a linha só espera ela fechar, e a resposta diz isso.
+fundo do Claude Code ou em outro terminal), a linha só espera ela fechar, e a resposta diz isso. Quando a \
+sessão aberta com um pedido termina (a linha de Estado diz feito, ou segue: nada, plano acabou sem esperar por \
+ele), o Argos manda um recado a você (ou à central do perfil, se você já não estiver no trilho), uma vez por \
+fim: leia-a com argos_read, feche-a ou dê a próxima etapa.
 - argos_end(session): encerra como o Encerrar da janela, tira a sessão do trilho, fecha junto o terminal dela \
 na coluna e devolve a linha para retomar a conversa. Nunca encerra a central. Sessão trabalhando, esperando, \
 abrindo, com comando em segundo plano, numa conversa no fundo do Claude Code (que segue rodando depois) ou com o \
@@ -45,6 +49,10 @@ terminal rodando um comando só fecha com force=true, e force só quando ele ped
 - argos_wake(session): acorda uma sessão dormindo do seu perfil. Uma sessão parada há 3 h, que não espera por \
 ele, dorme: o argos_list e o argos_read dizem dormindo, e o Claude Code dela não está aberto, então um \
 SendMessage não a acha. O argos_wake a põe na fila das ondas, e ela volta com a mesma conversa.
+- argos_unqueue(session): tira da fila das ondas uma sessão do seu perfil que espera nela para abrir (um \
+\"Retomar todas\", um reinício, um argos_wake, um recado). Ela fica no trilho, fechada e sem dormir, com a \
+conversa, as páginas e os recados guardados, que chegam quando ele a retomar. Para tirar só da fila, nunca o \
+argos_end, que a tira do trilho.
 - argos_send(session, text): um recado para uma sessão dormindo do seu perfil. O Argos o guarda, acorda a sessão \
 e o digita quando ela estiver parada, com o seu nome: os recados chegam na ordem em que vieram, cada um uma vez. \
 Para uma sessão acordada, use SendMessage.
@@ -83,7 +91,8 @@ setor. Só a central, em qualquer setor, e o chefe do setor, no dele.
 embaixo de quem pediu e, no topo, \"Chamando agora\". Na central, \"· mudou\" marca o que mudou desde a \
 leitura anterior dela. Ao pedido \"panorama\", responda com as duas linhas do topo.
 - argos_talk_open(para, tipo, assunto, texto), argos_talk_reply(conversa, texto) e argos_talks: as conversas \
-com outro perfil pelo Argos, só com um perfil que o seu declara e nunca de pasta de cliente. A mensagem de uma \
+com outro perfil pelo Argos, só com um perfil que o seu declara. De pasta de cliente, só a central do perfil, \
+com a lista privada do perfil (~/.argos/privado/<perfil>.txt) escrita por ela. A mensagem de uma \
 sessão passa pela central do perfil antes de sair, e a resposta chega digitada na sessão. A central confere a \
 saída com argos_talk_review(mensagem, acao, motivo) e decide a entrada com argos_talk_decide(conversa, acao, \
 sessao, motivo); quem fala por um lado encerra com argos_talk_decide, acao encerrar. Uma conversa aberta no \
@@ -446,7 +455,7 @@ fn tools() -> Value {
         },
         {
             "name": "argos_open",
-            "description": "Abre uma sessão nova do Claude Code no Argos, numa pasta do seu perfil, com o pedido inicial no argumento (nunca na linha de comando). O nome segue ^[a-z0-9-]{1,40}$ e não pode ser central. Para retomar uma conversa, passe resume com o id dela no lugar do prompt. Devolve o nome e a chave.",
+            "description": "Abre uma sessão nova do Claude Code no Argos, numa pasta do seu perfil, com o pedido inicial no argumento (nunca na linha de comando). O nome segue ^[a-z0-9-]{1,40}$ e não pode ser central. Para retomar uma conversa, passe resume com o id dela no lugar do prompt. Devolve o nome e a chave. Quando a sessão aberta com um pedido termina (Estado feito, ou segue: nada, plano acabou sem esperar por ele), o Argos manda um recado a você, ou à central do perfil se você já não estiver no trilho.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -481,6 +490,15 @@ fn tools() -> Value {
             }
         },
         {
+            "name": "argos_unqueue",
+            "description": "Tira da fila das ondas uma sessão do seu perfil que espera nela para abrir: ela fica no trilho, fechada e sem dormir, com a conversa, as páginas e os recados guardados, que chegam quando ele a retomar. Para tirar só da fila; o argos_end a tira do trilho.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"session": session},
+                "required": ["session"]
+            }
+        },
+        {
             "name": "argos_send",
             "description": "Um recado para uma sessão dormindo do seu perfil: o Argos o guarda, acorda a sessão e o digita quando ela estiver parada, com o seu nome. Os recados chegam na ordem em que vieram, cada um uma vez. Só de dentro de uma sessão do Argos. Para uma sessão acordada, use SendMessage.",
             "inputSchema": {
@@ -500,7 +518,8 @@ fn tools() -> Value {
                 "properties": {
                     "at": {"type": "string", "description": "A hora, no relógio dele: dd/mm hh:mm, ou só hh:mm para as próximas 24 h. Até 30 dias à frente."},
                     "text": {"type": "string", "description": "O lembrete, inteiro (até 64 KiB)."},
-                    "session": {"type": "string", "description": "O nome ou número da sessão; sem ele, esta."}
+                    "session": {"type": "string", "description": "O nome ou número da sessão; sem ele, esta."},
+                    "dele": {"type": "boolean", "description": "O lembrete é dele, não seu: o que ele tem de fazer àquela hora. Entra no Hoje dele, com a hora, como um pedido seu nas suas Pendências, e sai como os outros: pela resposta dele ou pela sua linha feito depois da hora; sem prova, uma hora depois diz que venceu."}
                 },
                 "required": ["at", "text"]
             }
@@ -582,7 +601,7 @@ fn tools() -> Value {
                     "sector": {"type": "string", "description": "O id do setor, como o argos_company o mostra entre parênteses."},
                     "fronts": {
                         "type": "array",
-                        "description": "Até 20 frentes. Cada uma: id (letras minúsculas, números e hífen), titulo (até 120), onde (onde está, numa frase, até 300), andou (até 3 frases do que andou hoje), proximo (o próximo passo), dele (até 8 itens {texto, id do pedido opcional, de 8 a 16 hexadecimais}), sessoes (os nomes das sessões que a seguram, até 6) e numeros (até 8 {valor, rotulo, fonte, lido: dd/mm hh:mm}).",
+                        "description": "Até 20 frentes. Cada uma: id (letras minúsculas, números e hífen), titulo (até 120), onde (onde está, numa frase, até 300), andou (até 3 frases do que andou hoje), proximo (o próximo passo), curto (onde está → o que vem, numa linha de até 70: a linha da frente no Hoje dele), dele (até 8 itens {texto, id do pedido opcional, de 8 a 16 hexadecimais}), sessoes (os nomes das sessões que a seguram, até 6) e numeros (até 8 {valor, rotulo, fonte, lido: dd/mm hh:mm}).",
                         "items": {"type": "object"}
                     }
                 },
@@ -591,7 +610,7 @@ fn tools() -> Value {
         },
         {
             "name": "argos_talk_open",
-            "description": "Abre uma conversa com outro perfil, pelo Argos: a central deste perfil confere a mensagem antes de ela sair. Só para um perfil que o seu declara (fala_com do perfis), e nunca de uma sessão em pasta de cliente. Escreva o texto para quem não conhece o seu perfil, sem dado de cliente; exemplo com dado inventado. A resposta chega digitada nesta sessão; acompanhe com argos_talks.",
+            "description": "Abre uma conversa com outro perfil, pelo Argos: a central deste perfil confere a mensagem antes de ela sair. Só para um perfil que o seu declara (fala_com do perfis). De pasta de cliente, só a central do perfil, e só com a lista privada do perfil (~/.argos/privado/<perfil>.txt) escrita, com termos. Escreva o texto para quem não conhece o seu perfil, sem dado de cliente; exemplo com dado inventado. A resposta chega digitada nesta sessão; acompanhe com argos_talks.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -649,7 +668,7 @@ fn tools() -> Value {
         },
         {
             "name": "argos_queue",
-            "description": "A fila de trabalhos do Argos: cada classe (sessao: as sessões que abrem, 3 de cada vez e até 20 acordadas; fundo: os trabalhos de fundo, 1 de cada vez), quem segura cada vaga e há quanto tempo, quem espera e há quanto tempo, e os atrasados (mais de 30 min na fila) com o motivo. Só lê.",
+            "description": "A fila de trabalhos do Argos: cada classe (sessao: as sessões que abrem, 3 de cada vez, e as do Retomar todas e os chefes até 20 acordadas; um acordar, um recado ou um lembrete passa das 20; fundo: os trabalhos de fundo, 1 de cada vez; local: o que pesa no Mac, 2 de cada vez; leve: os comandos leves, sem teto), quem segura cada vaga (o programa e a sessão, quando ditos) e há quanto tempo, quem espera e há quanto tempo, os atrasados (mais de 30 min na fila) com o motivo e quantos comandos rodaram sem o argosd. Só lê.",
             "inputSchema": {"type": "object", "properties": {}}
         }
     ])
@@ -1033,6 +1052,10 @@ fn call(me: &Caller, id: &Value, name: &str, args: &Value) -> Result<String, Str
                 Vec::new(),
             )
             .map_err(|f| f.text)?;
+            // In the queue: argosd marks it as this row's when its turn comes.
+            if let Some(ahead) = queue::queued_ahead(&key) {
+                return Ok(queue::queued_text(&name, ahead));
+            }
             // A session opened by a post's occupant, or by one of its tasks, is a task of that post.
             if let Some(by) = caller(&rail, me.key.as_deref(), &me.ancestors) {
                 let _ = cli::company_hang(&me.home, &key, &by.key);
@@ -1082,6 +1105,24 @@ fn call(me: &Caller, id: &Value, name: &str, args: &Value) -> Result<String, Str
             let queued = cli::wake(&me.home, &s.key, &by.key).map_err(|f| f.text)?;
             Ok(argos_core::sleep::waking(&s.name, queued))
         }
+        "argos_unqueue" => {
+            let target = text_arg(args, "session").ok_or("Falta session.")?;
+            let s = pick_in(&rail, &profile, target)?;
+            if s.central {
+                return Err(argos_core::queue::CENTRAL_STAYS.into());
+            }
+            if !s.queued {
+                return Err(argos_core::queue::not_queued(&s.name));
+            }
+            let by = caller(&rail, me.key.as_deref(), &me.ancestors)
+                .ok_or(argos_core::mail::NOT_INSIDE)?;
+            unqueue_told(
+                &s.name,
+                s.mail,
+                || row_mail(&me.home, &s.key),
+                || cli::unqueue(&me.home, &s.key, &by.key).map_err(|f| f.text),
+            )
+        }
         "argos_send" => {
             let target = text_arg(args, "session").ok_or("Falta session.")?;
             let text = text_arg(args, "text").ok_or("Falta text.")?;
@@ -1089,7 +1130,7 @@ fn call(me: &Caller, id: &Value, name: &str, args: &Value) -> Result<String, Str
             // The sender is a session of Argos; argosd reads its name from the rail.
             let by = caller(&rail, me.key.as_deref(), &me.ancestors)
                 .ok_or(argos_core::mail::NOT_INSIDE)?;
-            cli::send(&me.home, &s.key, &by.key, text, None).map_err(|f| f.text)?;
+            cli::send(&me.home, &s.key, &by.key, text, None, false).map_err(|f| f.text)?;
             if s.paused.is_some() {
                 return Ok(argos_core::pause::kept(&s.name));
             }
@@ -1112,12 +1153,20 @@ fn call(me: &Caller, id: &Value, name: &str, args: &Value) -> Result<String, Str
             let offset = crate::platform::utc_offset(t);
             let due = argos_core::mail::remind_at(at, t, offset)?;
             argos_core::mail::due_ok(due, t)?;
-            cli::send(&me.home, &s.key, &by.key, text, Some(due)).map_err(|f| f.text)?;
-            Ok(format!(
+            let his = args
+                .get("dele")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            cli::send(&me.home, &s.key, &by.key, text, Some(due), his).map_err(|f| f.text)?;
+            let mut said = format!(
                 "Marcado: o Argos entrega o lembrete a {} em {}. Se ela estiver fechada nessa hora, abre uma sessão nova na pasta dela.",
                 s.name,
                 argos_core::mail::set_for(due, offset)
-            ))
+            );
+            if his {
+                said.push_str(" É dele: entra no Hoje dele, com a hora, como um pedido seu, e sai pela prova depois da hora.");
+            }
+            Ok(said)
         }
         "argos_pending" => {
             let target = text_arg(args, "session").ok_or("Falta session.")?;
@@ -1174,8 +1223,8 @@ fn call(me: &Caller, id: &Value, name: &str, args: &Value) -> Result<String, Str
                 .iter()
                 .map(|s| (s.key.clone(), s.name.clone()))
                 .collect();
-            let classes =
-                argos_core::queue::named(cli::queue_view(&me.home).map_err(|f| f.text)?, &names);
+            let (classes, bare) = cli::queue_view(&me.home).map_err(|f| f.text)?;
+            let classes = queue::named(classes, &names);
             let late: usize = classes
                 .iter()
                 .map(|c| c.waiting.iter().filter(|w| w.late).count())
@@ -1185,7 +1234,8 @@ fn call(me: &Caller, id: &Value, name: &str, args: &Value) -> Result<String, Str
                 1 => "1 atrasado (mais de 30 min na fila).\n".to_string(),
                 n => format!("{n} atrasados (mais de 30 min na fila).\n"),
             };
-            Ok(format!("{head}{}", argos_core::queue::render(&classes)))
+            let bare = bare.map_or(String::new(), |b| queue::render_bare(&b));
+            Ok(format!("{head}{}{bare}", queue::render(&classes)))
         }
         "argos_company_power" => {
             let sector = text_arg(args, "sector").ok_or("Falta sector.")?;
@@ -1327,9 +1377,75 @@ fn talk_call(name: &str, args: &Value) -> Result<TalkCall, String> {
     })
 }
 
+/// What `argos_unqueue` answers for the row `name`, with what waits for it read from argosd's
+/// file (`read`, the row's own count: a reminder already due is no message waiting for its
+/// return), and `unqueue`, argosd taking it out of the queue. A file that does not read leaves
+/// the rail's count of messages, `on_rail`.
+fn unqueue_told(
+    name: &str,
+    on_rail: u32,
+    read: impl FnOnce() -> Option<argos_core::mail::RowMail>,
+    unqueue: impl FnOnce() -> Result<(), String>,
+) -> Result<String, String> {
+    // Read before argosd takes it out: out of the queue, the row's reminder already due opens a
+    // new session at the next tick, which takes it out of the file.
+    let mail = read().unwrap_or(argos_core::mail::RowMail {
+        messages: on_rail,
+        ..Default::default()
+    });
+    unqueue()?;
+    Ok(argos_core::queue::unqueued(name, mail))
+}
+
+/// What waits for the row `key` now (`Mailbox::row_mail`), read from argosd's file (never moved
+/// aside here: that is argosd's to do); None when it does not read.
+fn row_mail(home: &Path, key: &str) -> Option<argos_core::mail::RowMail> {
+    std::fs::read_to_string(home.join("mail.json"))
+        .ok()
+        .and_then(|text| argos_core::mail::Mailbox::from_json(&text).ok())
+        .map(|m| m.row_mail(key, now()))
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn argos_unqueue_reads_what_waits_for_the_row_before_argosd_takes_it_out() {
+        // Review of #287: out of the queue, closed and not asleep, the row has its reminder
+        // already due open a new session at the next tick, which takes it out of the file. Read
+        // after, a tick in between left the reminder out of the answer.
+        use argos_core::mail::RowMail;
+        let delivered = std::cell::Cell::new(false);
+        let answer = unqueue_told(
+            "dorme",
+            0,
+            || {
+                Some(RowMail {
+                    due: u32::from(!delivered.get()),
+                    ..Default::default()
+                })
+            },
+            || {
+                delivered.set(true);
+                Ok(())
+            },
+        );
+        assert_eq!(
+            answer.as_deref(),
+            Ok(argos_core::queue::unqueued(
+                "dorme",
+                RowMail {
+                    due: 1,
+                    ..Default::default()
+                }
+            )
+            .as_str())
+        );
+        // argosd's refusal is the answer, whatever the file says.
+        let refused = unqueue_told("dorme", 0, || None, || Err("recusa".into()));
+        assert_eq!(refused, Err("recusa".to_string()));
+    }
     use std::collections::BTreeMap;
     use std::os::unix::fs::PermissionsExt;
 

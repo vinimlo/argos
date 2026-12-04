@@ -131,9 +131,37 @@ pub fn started(pid: u32) -> Option<i64> {
 /// process of any user (`proc_pidinfo` answers 0 for one of root's, the case of 26/11).
 #[cfg(target_os = "macos")]
 fn started_by_kernel(pid: libc::pid_t) -> Option<i64> {
+    let buf = kinfo_proc(pid)?;
+    // SAFETY: `kinfo_proc` gives at least 648 bytes, and a `timeval` starts the first of them.
+    let start: libc::timeval = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast()) };
+    (start.tv_sec > 0).then_some(start.tv_sec)
+}
+
+/// The parent the kernel keeps, by `sysctl(KERN_PROC_PID)` as `ps` reads it, with no process
+/// started: a `ps` cost 4 to 7 ms a step (up to 42 at the p95), and a queue ticket walks five
+/// steps up from an agent's shell to find the central.
+#[cfg(target_os = "macos")]
+pub(crate) fn parent_by_kernel(pid: u32) -> Option<u32> {
+    let buf = kinfo_proc(libc::pid_t::try_from(pid).ok()?)?;
+    // `kp_eproc.e_ppid`: `kp_proc` is 296 bytes, and `e_ppid` sits 264 bytes into `kp_eproc`.
+    let ppid = i32::from_ne_bytes(buf[560..564].try_into().ok()?);
+    u32::try_from(ppid).ok()
+}
+
+/// The parent from `/proc/<pid>/stat`: field 4, the second after the command.
+#[cfg(target_os = "linux")]
+pub(crate) fn parent_by_kernel(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command, in parentheses, may hold spaces and parentheses: the fields follow the last.
+    let after = &stat[stat.rfind(')')? + 1..];
+    after.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// The kernel's `struct kinfo_proc` (648 bytes) of `pid`, which the libc crate does not declare
+/// for macOS. It answers for a process of any user.
+#[cfg(target_os = "macos")]
+fn kinfo_proc(pid: libc::pid_t) -> Option<[u8; 1024]> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
-    // A `struct kinfo_proc` (648 bytes), which the libc crate does not declare for macOS. Its first
-    // field, `kp_proc.p_un`, is a union whose `__p_starttime` is the start, a `struct timeval`.
     let mut buf = [0u8; 1024];
     let mut len = buf.len();
     // SAFETY: the name has 4 levels, `buf` holds `len` bytes, and nothing new is set.
@@ -148,12 +176,7 @@ fn started_by_kernel(pid: libc::pid_t) -> Option<i64> {
         )
     };
     // A pid with no process answers 0 with no bytes.
-    if rc != 0 || len < 648 {
-        return None;
-    }
-    // SAFETY: at least 648 bytes were written, and a `timeval` starts the first of them.
-    let start: libc::timeval = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast()) };
-    (start.tv_sec > 0).then_some(start.tv_sec)
+    (rc == 0 && len >= 648).then_some(buf)
 }
 
 /// The start from `/proc`: the boot time (`btime` of `/proc/stat`) and the clock ticks after it
@@ -255,5 +278,36 @@ mod tests {
     fn this_process_is_below_its_parent() {
         let chain = ancestors_of(std::process::id());
         assert_eq!(chain.first(), Some(&std::os::unix::process::parent_id()));
+    }
+
+    /// The kernel says every parent `ps` says, root's processes too, with no process started.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn the_kernel_says_each_parent_as_ps_does() {
+        let table = table().expect("ps answers");
+        let mut checked = 0;
+        for (&pid, (ppid, _)) in &table {
+            // A process may end, or lose its parent to init, between the two reads.
+            let Some(got) = parent_by_kernel(pid) else {
+                continue;
+            };
+            assert!(got == *ppid || got == 1, "{pid}: ps {ppid}, kernel {got}");
+            checked += 1;
+        }
+        assert!(checked >= table.len() / 2, "{checked} of {}", table.len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_child_has_this_process_as_parent_and_none_once_gone() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        assert_eq!(crate::platform::parent_of(pid), Some(std::process::id()));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(crate::platform::parent_of(pid), None);
     }
 }

@@ -23,6 +23,7 @@
 	import DropNotice from '$lib/components/DropNotice.svelte';
 	import NewProfile from '$lib/components/NewProfile.svelte';
 	import NewSession from '$lib/components/NewSession.svelte';
+	import GroupDialog from '$lib/components/GroupDialog.svelte';
 	import CompanyMap from '$lib/components/CompanyMap.svelte';
 	import Overview from '$lib/components/Overview.svelte';
 	import ReadingColumn from '$lib/components/ReadingColumn.svelte';
@@ -48,6 +49,7 @@
 		type PageReading
 	} from '$lib/column';
 	import { assignmentOptions, centralRail, railGroups } from '$lib/companyRail';
+	import { groupSections } from '$lib/groupRail';
 	import { railOf } from '$lib/panorama';
 	import { afterDrop, dropNotice } from '$lib/drop';
 	import {
@@ -71,6 +73,8 @@
 	import {
 		afterDismiss,
 	dismissNote,
+	olderAnswer,
+	olderNote,
 	type RailNotice,
 		centralNotice,
 		endMessage,
@@ -85,7 +89,7 @@
 	import { createSessionsStore } from '$lib/stores/sessions';
 	import { tauriTransport } from '$lib/transport';
 	import type { Link } from '$lib/links';
-	import type { OutsideView, SessionView } from '$lib/types';
+	import type { Group, OutsideView, SessionView } from '$lib/types';
 
 	const transport = tauriTransport();
 	const store = createSessionsStore(transport);
@@ -108,7 +112,9 @@
 	const rows = $derived(railRows(sessions, profile));
 	// The Central view with a company lists fewer rows (his yes of 24/11); the Empresa view all.
 	const groups = $derived(
-		grouped && map ? railGroups(rows, map) : [{ label: '', count: '', rows: centralRail(rows, map, $store.selectedKey) }]
+		grouped && map
+			? railGroups(rows, map)
+			: groupSections(centralRail(rows, map, $store.selectedKey), $store.groups, profile)
 	);
 	/** The rows as the rail shows them, the central first: what Cmd+1…9 counts. */
 	const ordered = $derived([...rows.filter(r => r.central), ...groups.flatMap(g => g.rows)]);
@@ -155,7 +161,9 @@
 		| { kind: 'rename'; session: SessionView }
 		| { kind: 'end'; session: SessionView }
 		| { kind: 'dismiss'; session: SessionView }
-		| { kind: 'bring'; outside: OutsideView };
+		| { kind: 'bring'; outside: OutsideView }
+		// "Novo grupo" (no group) or "Editar grupo".
+		| { kind: 'group'; group: Group | null; folder: string };
 	let dialog: Dialog | null = $state(null);
 	let error: RailNotice | null = $state(null);
 
@@ -177,7 +185,7 @@
 	const argosLens = $derived(argosLensOf(duckosEver, duckos, $store.profiles, $store.profile));
 	// What the window draws itself keeps the column, duck-os or not: the Pendências do Argos, the Volta, a picture.
 	const columnless = $derived(
-		!columnShown(duckosEver, duckos, $store.argosPending || argosLens || $store.view === 'volta' || pictureOnScreen($store.view, document))
+		!columnShown(duckosEver, duckos, $store.argosPending || argosLens || $store.view === 'today' || $store.view === 'volta' || $store.view === 'queue' || pictureOnScreen($store.view, document))
 	);
 	// The store asks the shown list again on another row's change only with a lens of it on screen.
 	$effect(() => {
@@ -344,9 +352,9 @@
 		const before = $store.selectedKey;
 		const index = ordered.findIndex(row => row.key === s.key);
 		const formerPlace = { before: index < 0 ? null : ordered[index + 1]?.key ?? null, profile };
-		const { error: text, mail_left } = await store.dismiss(s.key, force);
+		const { error: text, mail_left, mail_lost } = await store.dismiss(s.key, force);
 		if (force && text) return text; // Confirm keeps a refusal in the dialog.
-		const note = dismissNote(mail_left);
+		const note = dismissNote(mail_left, mail_lost);
 		if (!text && note) error = { key: null, text: note, formerPlace };
 		const next = afterDismiss(text, !!dialog);
 		if (next === 'ask') {
@@ -371,7 +379,27 @@
 				action: () => void act(s.key, async () => (await transport.request({ op: 'company_assign', key: s.key, post: option.post })).error)
 			});
 		}
+		if (!grouped && !s.group) {
+			items.push({ id: 'group-new', text: 'Criar grupo com esta pasta…', action: () => openGroup(s.cwd) });
+		}
 		if (!items.length) return;
+		const menu = await Menu.new({ items }).catch(() => null);
+		await menu?.popup().catch(() => undefined);
+	}
+
+	/** "Novo grupo": the folder field starts at `folder`, the chosen session's, or the profile's root. */
+	function openGroup(folder?: string) {
+		error = null;
+		const root = $store.profiles.find((p) => p.id === $store.profile)?.root;
+		dialog = { kind: 'group', group: null, folder: folder ?? selected?.cwd ?? root ?? home };
+	}
+
+	/** A right click on a group's header: edit it (its label and folders), or take it away (its sessions stay). */
+	async function groupMenu(group: Group) {
+		const items = [
+			{ id: 'group-edit', text: 'Editar grupo…', action: () => (dialog = { kind: 'group', group, folder: group.folder }) },
+			{ id: 'group-remove', text: 'Tirar grupo', action: () => void act(null, () => store.groupRemove(group.id)) }
+		];
 		const menu = await Menu.new({ items }).catch(() => null);
 		await menu?.popup().catch(() => undefined);
 	}
@@ -423,6 +451,24 @@
 		store.selectAfterAnswer(place.key);
 		void keysAfter('pasted');
 		return { placed: true };
+	}
+
+	/**
+	 * Retomar todas: the rows the last restart closed. The others it left out it says on the rail,
+	 * and only a Retomar todas while that note is there sends its offer back (`olderAnswer`);
+	 * argosd brings them only while the offer holds, and otherwise says why.
+	 */
+	async function resumeAll() {
+		const older = olderAnswer(error, profile, Date.now());
+		const before = $store.selectedKey;
+		error = null;
+		const reply = await store.resumeProfile(older ?? undefined);
+		const note = reply.error ? null : olderNote(reply.older_left);
+		if (reply.error) error = { key: null, text: reply.error };
+		else if (note && reply.older_offer)
+			error = { key: null, text: note, older: { profile, at: Date.now(), offer: reply.older_offer } };
+		else if (note) error = { key: null, text: note };
+		void keysAfter(actMove(before, $store.selectedKey));
 	}
 
 	/** An action of the rail; its refusal stays under the session it was about. */
@@ -763,6 +809,7 @@
 	{#if rail}
 		<Rail
 			bind:element={railElement}
+			glass={layout.glass}
 			{groups}
 			{grouped}
 			hasCompany={!!map}
@@ -789,11 +836,14 @@
 			onNew={() => openNew()}
 			onOverview={() => overview?.toggle()}
 			onResume={(s) => act(s.key, () => store.resume(s.key))}
-			onResumeAll={() => act(null, () => store.resumeProfile())}
+			onResumeAll={resumeAll}
 			onOpenCentral={() => act(null, () => store.openCentral())}
 			onMenu={rowMenu}
 			onBring={(o) => (dialog = { kind: 'bring', outside: o })}
 			onNewProfile={() => perform({ kind: 'new-profile' })}
+			onGroupNew={(group) => act(null, () => store.createIn(group, home))}
+			onGroupMenu={groupMenu}
+			onNewGroup={() => openGroup()}
 			pause={$store.pause}
 			onPause={togglePause}
 		/>
@@ -874,6 +924,10 @@
 					board={$store.board}
 					profiles={$store.profiles}
 					voltaOld={$store.voltaOld}
+					today={$store.today}
+					todayOld={$store.todayOld}
+					queue={$store.queue}
+					queueOld={$store.queueOld}
 					voltaMark={inputMark($store.sessions, $store.profile)}
 					onSelectRow={select}
 					sessions={$store.sessions}
@@ -935,6 +989,16 @@
 		sessions={$store.sessions}
 		{home}
 		onBring={(name) => store.bring(outside, name)}
+		onClose={closeDialog}
+	/>
+{:else if dialog?.kind === 'group'}
+	{@const group = dialog.group}
+	<GroupDialog
+		{home}
+		{group}
+		folder={dialog.folder}
+		onCreate={(label, folder, folders) => store.groupCreate(profile, label, folder, folders)}
+		onEdit={(label, folders) => (group ? store.groupEdit(group.id, label, folders) : Promise.resolve(null))}
 		onClose={closeDialog}
 	/>
 {:else if dialog?.kind === 'rename'}

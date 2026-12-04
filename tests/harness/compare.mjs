@@ -683,16 +683,19 @@ const headerFit = (page) =>
 		};
 	});
 
-/** Whether the thumb comes to lie over the pressed lens, with its slot's width, once it slid. */
-const thumbUnder = (page) =>
+/**
+ * Whether the thumb comes to lie over the pressed lens, with its slot's width, once it slid: within
+ * `within` px (1 by default), and within 3 s (WebKit headless draws the slide slowly).
+ */
+const thumbUnder = (page, within = 1) =>
 	page
 		.waitForFunction(
-			() => {
+			(px) => {
 				const thumb = document.querySelector('.sheet-head .switch .thumb')?.getBoundingClientRect();
 				const on = document.querySelector('.sheet-head .switch button.on')?.getBoundingClientRect();
-				return !!thumb && !!on && Math.abs(thumb.left - on.left) < 1 && Math.abs(thumb.width - on.width) < 1;
+				return !!thumb && !!on && Math.abs(thumb.left - on.left) < px && Math.abs(thumb.width - on.width) < px;
 			},
-			null,
+			within,
 			{ timeout: 3000 }
 		)
 		.then(() => '', () =>
@@ -730,11 +733,48 @@ async function reading(browser, name, say) {
 		.then(() => true, () => false);
 	say('a session opens on its Pendências', pending, await src());
 	const lenses = await lensSwitch(page);
-	// The Volta lens came in right after the Panorama with the livro de pedidos (#175, 27/11).
-	say('the switch is Panorama, Volta, Pendências and Terminal', lenses.labels.join(' · ') === 'Panorama · Volta · Pendências · Terminal', lenses.labels.join(' · '));
+	// The Volta lens came in right after the Panorama with the livro de pedidos (#175, 27/11), the Hoje
+	// came back first, and the Fila sits before the Terminal (#268).
+	say('the switch is Hoje, Panorama, Volta, Pendências, Fila and Terminal', lenses.labels.join(' · ') === 'Hoje · Panorama · Volta · Pendências · Fila · Terminal', lenses.labels.join(' · '));
 	say('every lens has room for its word', lenses.roomy, lenses.widths);
 	const under = await thumbUnder(page);
 	say('the thumb lies over the Pendências', !under, under);
+	// Each slot is as wide as its word, so its edges fall between pixels: the thumb takes them as
+	// drawn, not rounded to whole pixels (`offsetLeft` and `offsetWidth` left it up to 0.45 px off).
+	const exact = await thumbUnder(page, 0.05);
+	say('and to the fraction of a pixel', !exact, exact);
+	// A lens that changes width after the thumb is placed (the font arriving late, a word of another
+	// width) carries the thumb with it: the words grow here, then shrink back.
+	const wider = await page.addStyleTag({ content: '.sheet-head .switch button { letter-spacing: 0.12em; }' });
+	const grown = await thumbUnder(page, 0.05);
+	say('when the words grow, the thumb follows the pressed lens', !grown, grown);
+	// Pressed again while grown, the thumb is measured at the grown width; only the shrink can bring
+	// it back, so this check does not pass by a thumb that never moved.
+	const press = async (lens) => {
+		await page.click(`.sheet-head .switch button:has-text("${lens}")`);
+		await page.waitForFunction((l) => document.querySelector('.sheet-head .switch button.on')?.textContent.trim() === l, lens);
+	};
+	await press('Volta');
+	await press('Pendências');
+	await thumbUnder(page, 0.05);
+	await wider.evaluate((el) => el.remove());
+	const back = await thumbUnder(page, 0.05);
+	say('and when they shrink back, too', !back, back);
+	// The Ver todas flies the sheet in and out by a scale on it, and a card clicked mid-flight picks
+	// its session's lens while the sheet is still scaled. The thumb is measured in the sheet's own
+	// units, so it lies whole over the lens once the sheet lands (no lens changes size then, so no
+	// second measure would come).
+	await page.evaluate(() => {
+		const sheet = document.querySelector('main.sheet');
+		sheet.style.transformOrigin = '0 0';
+		sheet.style.transform = 'translate(40px, 30px) scale(0.3)';
+	});
+	await press('Volta');
+	await page.waitForTimeout(400);
+	await page.evaluate(() => (document.querySelector('main.sheet').style.transform = ''));
+	const landed = await thumbUnder(page, 0.05);
+	say('a lens picked while the sheet flies at a scale: once it lands, the thumb lies whole over it', !landed, landed);
+	await press('Pendências');
 	await page.waitForTimeout(600);
 	const idle = await page.locator('.spine .tick').count();
 	say('on the Pendências the spine draws no tick', idle === 0, String(idle));
@@ -2253,6 +2293,66 @@ async function board(browser, name, say) {
 	await page.close();
 }
 
+// The board in the column at its narrowest (READING_MIN, where his divider stands), in a normal
+// window and in a full screen one. On 01/12 a front whose state named a long session kept a letter
+// per line for its title, and each block became a strip as tall as the screen: the state, on one line,
+// took the header's row. The title keeps room for its words, and nothing runs out of the column.
+// BOARD_JSON names a file mounted from outside the repository with another board message (the
+// capture of his own day, never committed); without it, the sample's board with long session names.
+const BOARD_NARROW = [
+	['normal', { width: 1680, height: 1050 }],
+	['cheia', { width: 2560, height: 1440 }]
+];
+const longNames = (board) => ({
+	...board,
+	sectors: board.sectors.map((s) => ({
+		...s,
+		fronts: s.fronts.map((f) => ({ ...f, sessions: f.sessions.map((x) => ({ ...x, name: `${x.name}-com-um-nome-de-sessao-comprido` })) }))
+	}))
+});
+
+async function boardNarrow(browser, name, say) {
+	const day = process.env.BOARD_JSON ? JSON.parse(readFileSync(process.env.BOARD_JSON, 'utf8')).board : longNames(BOARD_DAY);
+	for (const [size, viewport] of BOARD_NARROW) {
+		const page = await browser.newPage({ viewport, deviceScaleFactor: 2 });
+		page.setDefaultTimeout(8000);
+		await page.route('http://localhost:3200/**', (route) =>
+			route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: BLANK })
+		);
+		await page.addInitScript({
+			content: `localStorage.setItem('argos.layout', JSON.stringify({ railHidden: false, terminalShare: 0.95 })); window.__duckosUp = true; window.__profiles = ${BOARD_PROFILES}; window.__panoramaOf = () => (${JSON.stringify(BOARD_READ)}); window.__boardOf = () => (${JSON.stringify(day)});${STUB}`
+		});
+		await page.goto(APP, { waitUntil: 'load', timeout: 30000 });
+		await page.waitForSelector('.xterm-screen', { timeout: 60000 });
+		await page.locator('.sheet-head .switch button', { hasText: 'Panorama' }).click();
+		await page.waitForSelector('section.column .panorama .board', { state: 'visible' });
+		await page.waitForTimeout(500);
+		const seen = await page.evaluate(() => {
+			const column = document.querySelector('section.column').getBoundingClientRect();
+			const fronts = [...document.querySelectorAll('section.column .board .front')];
+			return {
+				column: Math.round(column.width),
+				// A title narrower than this many pixels breaks its words letter by letter.
+				narrow: fronts
+					.map((f) => ({ title: f.querySelector('h3').textContent, width: Math.round(f.querySelector('h3').getBoundingClientRect().width) }))
+					.filter((t) => t.width < 160),
+				out: fronts
+					.filter((f) => [...f.querySelectorAll('header, header > *')].some((e) => e.getBoundingClientRect().right > column.right + 1))
+					.map((f) => f.querySelector('h3').textContent)
+			};
+		});
+		say(`${size}: the column is at its narrowest`, seen.column <= 420, String(seen.column));
+		say(`${size}: every front's title keeps room for its words`, seen.narrow.length === 0, JSON.stringify(seen.narrow));
+		say(`${size}: no front's header runs out of the column`, seen.out.length === 0, JSON.stringify(seen.out));
+		const column = await page.locator('section.column').boundingBox();
+		await page.screenshot({ path: `${OUT}/app-${name}-board-narrow-${size}.png`, clip: column });
+		await page.locator('section.column .board .front').nth(1).scrollIntoViewIfNeeded();
+		await page.waitForTimeout(200);
+		await page.screenshot({ path: `${OUT}/app-${name}-board-narrow-${size}-second.png`, clip: column });
+		await page.close();
+	}
+}
+
 async function panorama(browser, name, say) {
 	const mock = await browser.newPage({ viewport: { width: 530, height: 1000 }, deviceScaleFactor: 2 });
 	await mock.goto(PANORAMA_SAMPLE, { waitUntil: 'load', timeout: 30000 });
@@ -2548,7 +2648,7 @@ async function volta(browser, name, say) {
 	await page.goto(APP, { waitUntil: 'load', timeout: 30000 });
 	await page.waitForSelector('.xterm-screen', { timeout: 60000 });
 	const lenses = await page.evaluate(() => [...document.querySelectorAll('.sheet-head .switch button')].map((b) => b.textContent.trim()));
-	say('the switch is Panorama, Volta, Pendências and Terminal', JSON.stringify(lenses) === JSON.stringify(['Panorama', 'Volta', 'Pendências', 'Terminal']), JSON.stringify(lenses));
+	say('the switch is Hoje, Panorama, Volta, Pendências and Terminal', JSON.stringify(lenses) === JSON.stringify(['Hoje', 'Panorama', 'Volta', 'Pendências', 'Terminal']), JSON.stringify(lenses));
 	await page.locator('.sheet-head .switch button', { hasText: 'Volta' }).click();
 	await page.waitForSelector('section.column .volta', { state: 'visible' });
 	await page.waitForTimeout(500);
@@ -2605,6 +2705,441 @@ async function volta(browser, name, say) {
 	say('a click on an item chooses its row', chosen === want, `${chosen} / ${want}`);
 	await page.close();
 }
+
+// The Hoje lens, block "É com você", beside its sample with invented text (`today-sample.html`),
+// the twin of the screen he approved on 01/12: what has an hour first, by the hour, then the rest
+// from the oldest, one line per front, the screen as the ceiling with "mais N". Drawn by the window
+// from what argosd sent, with no frame of the duck-os and no id.
+const TODAY_SAMPLE = 'file:///harness/today-sample.html';
+const day = (h, m, back = 0) => Math.floor(new Date(2026, 11, 1 - back, h, m).getTime() / 1000);
+// The scenes' clock: their day is 01/12, so the page's now is 01/12 too, whatever the date of the
+// run (on the real clock, every hour of that day read as a date once the run's own day turned).
+// Only Date is fixed: the timers run.
+const TODAY_NOW = day(18, 0) * 1000;
+const tentry = (id, key, kind, title, commands = []) => ({ id, key, kind, title, commands, asked_at: day(9, 0) });
+const tgroup = (front, who, since, entries, hour = null) => ({ front, who, hour, since, entries });
+const TODAY = {
+	timed: [
+		// His reminder (`argos_remind` with dele), past its hour by more than an hour (the scene's clock
+		// is 18:00) with no proof. It takes the line a third hour took, so the column's room is the same.
+		{ ...tgroup('a estufa', { kind: 'reminder', due: day(11, 0) }, day(9, 0), [tentry('t0', 'k3', 'task', 'Ligar para o vidraceiro')], '11:00'), expired: '11:00' },
+		tgroup('a estufa', { kind: 'session', name: 'estufa' }, day(9, 0), [tentry('t1', 'k3', 'decision', 'Escolher a lona da estufa às 15:30')], '15:30'),
+		tgroup('o app da feira', { kind: 'central', name: 'feira-app' }, day(9, 10), [tentry('t2', 'k8', 'task', 'Reiniciar o app da feira às 17:30', ['bash ~/linhas/feira-reinicio.sh'])], '17:30')
+	],
+	untimed: [
+		tgroup('Posto da horta', { kind: 'chief', sector: 'horta', at: day(13, 26) }, day(22, 55, 2), [tentry('u1', 'k11', 'decision', 'Contratar o posto de crescimento da horta?')]),
+		tgroup('Divulgação da feira', { kind: 'chief', sector: 'feira', at: day(5, 1) }, day(12, 7, 1), [tentry('u2', 'k9', 'decision', 'O post do fórum saiu no domingo?')]),
+		tgroup('Alarmes do regador', { kind: 'chief', sector: 'horta', at: day(13, 26) }, day(12, 9, 1), [tentry('u3', 'k11', 'decision', 'Os limites do alarme do regador'), tentry('u4', 'k11', 'task', 'Criar o token do regador')]),
+		tgroup('a compra de teste', { kind: 'session', name: 'compra' }, day(15, 58, 1), [tentry('u5', 'k12', 'task', 'Uma compra de teste no cartão, pela folha')]),
+		tgroup('Os PRs da vitrine', { kind: 'chief', sector: 'vitrine', at: day(6, 48) }, day(20, 5, 1), [tentry('u6', 'k10', 'task', 'Rodar a linha a dos PRs da vitrine', ['bash ~/linhas/vitrine-a.sh']), tentry('u7', 'k10', 'decision', 'A amostra das recomendações serve?')]),
+		...Array.from({ length: 9 }, (_, n) => tgroup(`frente ${n + 1} da oficina`, { kind: 'session', name: 'oficina' }, day(1 + n, 0), [tentry(`x${n}`, 'k5', 'task', `Ver o passo ${n + 1} da oficina`)]))
+	],
+	tally: { open: 322, waiting: 36, answered: 106, replaced: 21, repeated: 46, nobody: 113 }
+};
+// What left since his look (08:00 of the day), with its proofs.
+const TODAY_LEFT = {
+	since: day(8, 0),
+	left: [
+		{ entry: tentry('l1', 'k3', 'task', 'Abrir a janela da estufa'), exit: { by: 'answered', at: day(11, 40) } },
+		{ entry: tentry('l2', 'k8', 'task', 'Trocar o cabo da feira'), exit: { by: 'replaced', at: day(10, 5), name: 'feira-app' } }
+	],
+	news: [
+		{ front: 'a estufa', text: 'A lona chegou e foi medida na parede norte.', at: day(13, 2), by: { kind: 'answer', key: 'k3' } },
+		{ front: 'Alarmes do regador', text: 'O sensor do regador ligou de novo.', at: day(12, 40), by: { kind: 'board', sector: 'horta' } }
+	],
+	// The fronts moving without him, by sector, and the count of the rest.
+	fronts: {
+		moving: [
+			{ sector_id: 'horta', id: 'estufa', sector: 'A horta', front: 'A estufa nova', short: 'lona medida → comprar os ganchos', key: 'k3' },
+			{ sector_id: 'horta', id: 'regador', sector: 'A horta', front: 'O regador', short: 'sensor trocado → ler a semana', key: null },
+			{ sector_id: 'feira', id: 'banca', sector: 'A feira', front: 'A banca de sábado', short: 'fotos prontas → a placa', key: 'k10' },
+			{ sector_id: 'feira', id: 'planilha', sector: 'A feira', front: 'A planilha', short: 'somar as notas de novembro', key: null }
+		],
+		stopped: 12,
+		closed: 2
+	}
+};
+
+// His real day, for the capture a slice is done by (never in the repository): TODAY_JSON names a
+// file mounted from outside with the `today` message argosd built from a read-only copy (its `mine`, or
+// the whole message with the cut, what left and what happened), TODAY_RAIL one with
+// the rail's rows, TODAY_SIZE the window (`2560x1440`) and TODAY_SHARE the terminal's share of it.
+// The scene then only draws the window and says whether the lens fits, with no check of its own.
+async function todayReal(browser, name, say) {
+	const [width, height] = (process.env.TODAY_SIZE ?? '2560x1440').split('x').map(Number);
+	// The `today` message's fields: its `mine`, and its cut with what left and happened after it.
+	const real = JSON.parse(readFileSync(process.env.TODAY_JSON, 'utf8'));
+	const mine = JSON.stringify(real.mine ?? real);
+	const cut = JSON.stringify({ since: real.since ?? null, left: real.left ?? [], news: real.news ?? [], fronts: real.fronts });
+	const rail = process.env.TODAY_RAIL ? readFileSync(process.env.TODAY_RAIL, 'utf8') : 'null';
+	const share = Number(process.env.TODAY_SHARE ?? '0.74');
+	// His clock, not the node's: the ages on the lens are read in the page's time zone.
+	const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 2, timezoneId: process.env.TODAY_TZ ?? 'America/Bahia' });
+	page.setDefaultTimeout(20000);
+	await page.route('http://localhost:3200/**', (route) =>
+		route.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><title>duck-os</title>' })
+	);
+	const rows = `(session) => { const r = ${rail}; return r ? r.map((o) => session(o)) : null; }`;
+	await page.addInitScript({
+		content: `localStorage.setItem('argos.layout', JSON.stringify({ railHidden: false, terminalShare: ${share} })); window.__duckosUp = true; window.__rail = ${rows}; window.__todayOf = () => (${mine}); window.__todayLeftOf = () => (${cut});${STUB}`
+	});
+	await page.goto(APP, { waitUntil: 'load', timeout: 30000 });
+	await page.waitForSelector('.xterm-screen', { timeout: 60000 });
+	await page.locator('.sheet-head .switch button', { hasText: 'Hoje' }).click();
+	await page.waitForSelector('section.column .today', { state: 'visible' });
+	await page.waitForTimeout(800);
+	const fit = await page.evaluate(() => {
+		const t = document.querySelector('section.column .today');
+		const c = document.querySelector('section.column');
+		return { over: t.scrollHeight - t.clientHeight, column: Math.round(c.getBoundingClientRect().width), height: t.clientHeight };
+	});
+	say(`his day fits the screen (column ${fit.column} px wide)`, fit.over <= 0, JSON.stringify(fit));
+	await page.screenshot({ path: `${OUT}/real-${name}-today-${width}x${height}.png` });
+	// "mais N" open: the rest scrolls inside the column, with "mostrar menos" on screen.
+	if (await page.locator('section.column .today .more').count()) {
+		await page.locator('section.column .today .more').click();
+		await page.waitForTimeout(300);
+		const open = await page.evaluate(() => {
+			const t = document.querySelector('section.column .today');
+			const box = t.getBoundingClientRect();
+			const f = t.querySelector('.more').getBoundingClientRect();
+			return { over: t.scrollHeight - t.clientHeight, fewer: f.top >= box.top && f.bottom <= box.bottom + 1 };
+		});
+		say('open, his day still fits, with "mostrar menos" on screen', open.over <= 0 && open.fewer, JSON.stringify(open));
+		await page.screenshot({ path: `${OUT}/real-${name}-today-${width}x${height}-open.png` });
+	}
+	await page.close();
+}
+
+// A notebook's column with five fronts that moved since his look: what is his comes first, and the
+// room it leaves under it goes to what happened, so no gap stays between the two blocks.
+const TODAY_LEFT_FIVE = {
+	...TODAY_LEFT,
+	news: [
+		...TODAY_LEFT.news,
+		{ front: 'a vitrine', text: 'As fotos novas da vitrine subiram.', at: day(12, 20), by: { kind: 'board', sector: 'vitrine' } },
+		{ front: 'a compra de teste', text: 'A compra no cartão passou.', at: day(11, 5), by: { kind: 'answer', key: 'k12' } },
+		{ front: 'o posto da horta', text: 'O chefe da horta escreveu o quadro.', at: day(9, 30), by: { kind: 'board', sector: 'horta' } }
+	]
+};
+
+async function todayNotebook(browser, say, mine = TODAY, label = 'many') {
+	const page = await browser.newPage({ viewport: { width: 1512, height: 945 }, deviceScaleFactor: 2 });
+	await page.clock.setFixedTime(TODAY_NOW);
+	page.setDefaultTimeout(8000);
+	await page.route('http://localhost:3200/**', (route) =>
+		route.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><title>duck-os</title>' })
+	);
+	await page.addInitScript({
+		content: `localStorage.setItem('argos.layout', JSON.stringify({ railHidden: false, terminalShare: 0.74 })); window.__duckosUp = true; window.__todayOf = () => (${JSON.stringify(mine)}); window.__todayLeftOf = () => (${JSON.stringify(TODAY_LEFT_FIVE)});${STUB}`
+	});
+	await page.goto(APP, { waitUntil: 'load', timeout: 30000 });
+	await page.waitForSelector('.xterm-screen', { timeout: 60000 });
+	await page.locator('.sheet-head .switch button', { hasText: 'Hoje' }).click();
+	await page.waitForSelector('section.column .today .left .news', { state: 'visible' });
+	await page.waitForTimeout(800);
+	const seen = await page.evaluate(() => {
+		const t = document.querySelector('section.column .today');
+		const mine = t.querySelector('section:not(.left):not(.fronts)').getBoundingClientRect();
+		const left = t.querySelector('section.left').getBoundingClientRect();
+		const lines = [...t.querySelectorAll('section.left .news li')].map((n) => n.getBoundingClientRect().height);
+		return {
+			over: t.scrollHeight - t.clientHeight,
+			column: Math.round(t.getBoundingClientRect().width),
+			gap: Math.round(left.top - mine.bottom),
+			lines: lines.length,
+			line: Math.round(Math.min(...lines)),
+			moreMine: t.querySelector('section:not(.left):not(.fronts) .more')?.textContent?.trim() ?? null,
+			moreNews: t.querySelector('section.left .news + .word')?.textContent?.trim() ?? null
+		};
+	});
+	if (label === 'few') {
+		// Two fronts of his leave most of the column: what happened grows to all five, in any engine.
+		say(
+			'on a notebook with little of his, what happened grows into the room up to five lines',
+			seen.over <= 0 && seen.lines === 5 && seen.moreNews === null,
+			JSON.stringify(seen)
+		);
+		await page.close();
+		return;
+	}
+	say(
+		'on a notebook, what happened takes the room his list leaves: no gap between the two blocks',
+		seen.over <= 0 && seen.moreMine !== null && seen.lines >= 2 && (seen.moreNews === null || seen.gap < seen.line),
+		JSON.stringify(seen)
+	);
+	await page.screenshot({ path: `${OUT}/notebook-today-1512x945.png` });
+	// "mais N desde que você olhou" open: his list stays as it was, the rest scrolls inside the block,
+	// and "mostrar menos" closes it.
+	const mineOf = () =>
+		page.evaluate(() => {
+			const t = document.querySelector('section.column .today');
+			return {
+				untimed: t.querySelectorAll('section:not(.left):not(.fronts) li.untimed').length,
+				more: t.querySelector('section:not(.left):not(.fronts) .more')?.textContent?.trim() ?? null,
+				over: t.scrollHeight - t.clientHeight,
+				news: t.querySelectorAll('section.left .news li').length,
+				word: t.querySelector('section.left .news + .word')?.textContent?.trim() ?? null
+			};
+		});
+	const closed = await mineOf();
+	await page.locator('section.column .today section.left .news + .word').click();
+	await page.waitForTimeout(400);
+	const opened = await mineOf();
+	say(
+		'"mais N desde que você olhou" open keeps his list on screen, and "mostrar menos" is there',
+		opened.untimed === closed.untimed && opened.more === closed.more && opened.over <= 0 && opened.news === 5 && opened.word === 'mostrar menos',
+		JSON.stringify({ closed, opened })
+	);
+	await page.locator('section.column .today section.left .news + .word').click();
+	await page.waitForTimeout(400);
+	const again = await mineOf();
+	say('"mostrar menos" closes what happened again', JSON.stringify(again) === JSON.stringify(closed), JSON.stringify(again));
+	// The fronts moving without him come after what happened: on a notebook, "mais N andando" opens
+	// them in place, his list stays, and what happened steps aside.
+	const frontsOf = () =>
+		page.evaluate(() => {
+			const t = document.querySelector('section.column .today');
+			return {
+				untimed: t.querySelectorAll('section:not(.left):not(.fronts) li.untimed').length,
+				more: t.querySelector('section:not(.left):not(.fronts) .more')?.textContent?.trim() ?? null,
+				lines: t.querySelectorAll('section.fronts li').length,
+				head: Math.round(t.querySelector('section.fronts h2')?.getBoundingClientRect().height ?? 0),
+				foot: t.querySelector('section.fronts .foot')?.textContent?.replace(/\s+/g, ' ').trim() ?? null,
+				left: t.querySelector('section.left') !== null,
+				over: t.scrollHeight - t.clientHeight
+			};
+		});
+	const shut = await frontsOf();
+	const hidden = 4 - shut.lines;
+	say(
+		'on a notebook, the fronts moving without him get what is left, and the rest is "mais N andando"',
+		shut.over <= 0 && hidden > 0 && shut.head > 0 && shut.head < 20 && shut.foot === `mais ${hidden} andando · 12 paradas · 2 fecharam hoje`,
+		JSON.stringify(shut)
+	);
+	await page.locator('section.column .today section.fronts .foot .word').click();
+	await page.waitForTimeout(400);
+	const wide = await frontsOf();
+	say(
+		'"mais N andando" open keeps his list, what happened steps aside, and "mostrar menos" is there',
+		wide.lines === 4 &&
+			wide.untimed === shut.untimed &&
+			wide.more === shut.more &&
+			!wide.left &&
+			wide.over <= 0 &&
+			wide.foot === 'mostrar menos · 12 paradas · 2 fecharam hoje',
+		JSON.stringify(wide)
+	);
+	await page.locator('section.column .today section.fronts .foot .word').click();
+	await page.waitForTimeout(400);
+	const back = await frontsOf();
+	say('"mostrar menos" closes the fronts again', JSON.stringify(back) === JSON.stringify(shut), JSON.stringify(back));
+	await page.close();
+}
+
+async function today(browser, name, say) {
+	if (process.env.TODAY_JSON) return todayReal(browser, name, say);
+	const mock = await browser.newPage({ viewport: { width: 640, height: 1000 }, deviceScaleFactor: 2 });
+	await mock.goto(TODAY_SAMPLE, { waitUntil: 'load', timeout: 30000 });
+	await mock.waitForTimeout(400);
+	await mock.screenshot({ path: `${OUT}/mock-${name}-today.png`, fullPage: true });
+	await mock.close();
+
+	const page = await browser.newPage({ viewport: { width: 1680, height: 1100 }, deviceScaleFactor: 2 });
+	await page.clock.setFixedTime(TODAY_NOW);
+	page.setDefaultTimeout(8000);
+	await page.route('http://localhost:3200/**', (route) =>
+		route.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><title>duck-os</title>' })
+	);
+	await page.addInitScript({
+		content: `window.__duckosUp = true; window.__todayOf = () => (${JSON.stringify(TODAY)}); window.__todayLeftOf = () => (${JSON.stringify(TODAY_LEFT)});${STUB}`
+	});
+	await page.goto(APP, { waitUntil: 'load', timeout: 30000 });
+	await page.waitForSelector('.xterm-screen', { timeout: 60000 });
+	const lenses = await page.evaluate(() => [...document.querySelectorAll('.sheet-head .switch button')].map((b) => b.textContent.trim()));
+	say('the Hoje comes first in the switch', lenses[0] === 'Hoje', JSON.stringify(lenses));
+	await page.locator('.sheet-head .switch button', { hasText: 'Hoje' }).click();
+	await page.waitForSelector('section.column .today', { state: 'visible' });
+	await page.waitForTimeout(600);
+	const seen = await page.evaluate(() => ({
+		frames: document.querySelectorAll('section.column iframe').length,
+		timed: [...document.querySelectorAll('section.column .today li.timed .when')].map((n) => n.textContent.trim()),
+		untimed: [...document.querySelectorAll('section.column .today li.untimed .what')].map((n) => n.textContent.replace(/\s+/g, ' ').trim()),
+		more: document.querySelector('section.column .today .more')?.textContent?.trim() ?? null,
+		over: (() => {
+			const t = document.querySelector('section.column .today');
+			return t.scrollHeight - t.clientHeight;
+		})()
+	}));
+	say('no frame of the duck-os', seen.frames === 0, String(seen.frames));
+	say('what has an hour first, by the hour', JSON.stringify(seen.timed) === JSON.stringify(['11:00', '15:30', '17:30']), JSON.stringify(seen.timed));
+	const reminder = await page.evaluate(() => {
+		const li = document.querySelector('section.column .today li.timed');
+		const late = li?.querySelector('.expired');
+		return {
+			late: late?.textContent?.trim() ?? null,
+			color: late ? getComputedStyle(late).color : null,
+			who: li?.querySelector('.sub')?.textContent?.replace(/\s+/g, ' ').trim() ?? null
+		};
+	});
+	say(
+		'his reminder past its hour says it expired, in terracotta',
+		reminder.late === 'venceu às 11:00' && reminder.color === 'rgb(217, 139, 95)' && reminder.who === 'a estufa · lembrete seu',
+		JSON.stringify(reminder)
+	);
+	say('the rest from the oldest', seen.untimed[0]?.includes('posto de crescimento') && seen.untimed[1]?.includes('fórum'), JSON.stringify(seen.untimed.slice(0, 3)));
+	say('two requests of one front are one line', seen.untimed.some((t) => t.includes('(+1)')), JSON.stringify(seen.untimed));
+	say('the screen is the ceiling: nothing below the fold, and "mais N" for the rest', seen.over <= 0 && /^mais \d+ esperando você$/.test(seen.more ?? ''), `${seen.over} ${seen.more}`);
+	const named = await page.evaluate(() => {
+		const text = document.querySelector('section.column .today')?.textContent ?? '';
+		return /\b(k\d+|t\d|u\d|x\d)\b/.test(text) ? ['key or id'] : [];
+	});
+	say('no key or id on screen', named.length === 0, JSON.stringify(named));
+	const column = await page.locator('section.column').boundingBox();
+	await page.screenshot({ path: `${OUT}/app-${name}-today.png`, clip: column });
+	await page.locator('section.column .today .more').click();
+	await page.waitForTimeout(200);
+	// Open, every line is reachable on screen: the list scrolls inside the column, the last line
+	// scrolls into it, and "mostrar menos" stays in the column, not below its edge.
+	const placed = await page.evaluate(() => {
+		const today = document.querySelector('section.column .today');
+		const box = today.getBoundingClientRect();
+		const rows = [...today.querySelectorAll('li.untimed')];
+		const last = rows[rows.length - 1];
+		last.scrollIntoView({ block: 'nearest' });
+		const r = last.getBoundingClientRect();
+		const fewer = today.querySelector('.more');
+		const f = fewer.getBoundingClientRect();
+		const inside = (q) => q.top >= box.top - 1 && q.bottom <= box.bottom + 1 && q.height > 0;
+		return {
+			lines: rows.length,
+			last: inside(r),
+			fewer: fewer.textContent.trim(),
+			fewerInside: inside(f),
+			over: today.scrollHeight - today.clientHeight,
+			window: r.bottom <= window.innerHeight
+		};
+	});
+	say(
+		'"mais" opens the rest in place, every line on screen',
+		placed.lines === TODAY_UNTIMED && placed.last && placed.window && placed.fewer === 'mostrar menos' && placed.fewerInside && placed.over <= 0,
+		JSON.stringify(placed)
+	);
+	const aside = await page.evaluate(() => document.querySelector('section.column .today .left') === null);
+	say('open, what happened steps aside for the list', aside, String(aside));
+	await page.locator('section.column .today .more').click();
+	await page.waitForTimeout(300);
+	const closed = await page.evaluate(() => document.querySelector('section.column .today .more')?.textContent?.trim() ?? null);
+	say('"mostrar menos" closes it again', /^mais \d+ esperando você$/.test(closed ?? ''), String(closed));
+	await page.locator('section.column .today li.timed .what').first().click();
+	await page.waitForTimeout(300);
+	const chosen = await page.evaluate(() => document.querySelector('.sheet-head .name')?.textContent ?? null);
+	const want = await page.evaluate(() => window.__sessions.find((s) => s.key === 'k3')?.name ?? null);
+	say('a click on a line chooses the row that asked', chosen === want, `${chosen} / ${want}`);
+	// What left since his look: one line, and "ver" opens each exit with its proof and "desfazer".
+	await page.locator('.sheet-head .switch button', { hasText: 'Hoje' }).click();
+	await page.waitForSelector('section.column .today .left', { state: 'visible' });
+	const since = await page.evaluate(() => ({
+		title: document.querySelector('section.column .today .left h2')?.textContent?.replace(/\s+/g, ' ').trim() ?? null,
+		news: [...document.querySelectorAll('section.column .today .left .news li')].map((n) => n.textContent.replace(/\s+/g, ' ').trim()),
+		head: document.querySelector('section.column .today .left .head span')?.textContent?.trim() ?? null
+	}));
+	say(
+		'what happened since his look, one line per front, and what left in one line',
+		since.title === 'Desde que você olhou às 08:00' &&
+			JSON.stringify(since.news) ===
+				JSON.stringify(['13:02a estufa A lona chegou e foi medida na parede norte.', '12:40Alarmes do regador O sensor do regador ligou de novo.']) &&
+			since.head === '2 saíram',
+		JSON.stringify(since)
+	);
+	// The fronts moving without him: a sector's label once, each front in one line, and the rest counted.
+	const fronts = () =>
+		page.evaluate(() => {
+			const s = document.querySelector('section.column .today .fronts');
+			const t = document.querySelector('section.column .today');
+			return {
+				title: s?.querySelector('h2')?.textContent?.replace(/\s+/g, ' ').trim() ?? null,
+				lines: [...(s?.querySelectorAll('li') ?? [])].map((li) => [
+					li.querySelector('.sector')?.textContent?.trim() ?? '',
+					li.querySelector('.said')?.textContent?.replace(/\s+/g, ' ').trim() ?? ''
+				]),
+				foot: s?.querySelector('.foot')?.textContent?.replace(/\s+/g, ' ').trim() ?? null,
+				one: [...(s?.querySelectorAll('.said') ?? [])].every((n) => n.getBoundingClientRect().height < 24),
+				left: document.querySelector('section.column .today .left') !== null,
+				over: t.scrollHeight - t.clientHeight
+			};
+		});
+	const seenFronts = await fronts();
+	say(
+		'the fronts moving without him, one line each by sector, and the rest counted',
+		seenFronts.title === 'Frentes andando sem você onde está → o que vem' &&
+			seenFronts.lines.length >= 3 &&
+			JSON.stringify(seenFronts.lines.slice(0, 3)) ===
+				JSON.stringify([
+					['A horta', 'A estufa nova · lona medida → comprar os ganchos'],
+					['', 'O regador · sensor trocado → ler a semana'],
+					['A feira', 'A banca de sábado · fotos prontas → a placa']
+				]) &&
+			seenFronts.foot.endsWith('12 paradas · 2 fecharam hoje') &&
+			seenFronts.one &&
+			seenFronts.over <= 0,
+		JSON.stringify(seenFronts)
+	);
+	if (seenFronts.lines.length < 4) {
+		await page.locator('section.column .today .fronts .foot .word').click();
+		await page.waitForTimeout(300);
+		const opened = await fronts();
+		say(
+			'"mais N andando" opens the rest in place, and what happened steps aside',
+			opened.lines.length === 4 && !opened.left && opened.over <= 0 && opened.foot.startsWith('mostrar menos'),
+			JSON.stringify(opened)
+		);
+		await page.locator('section.column .today .fronts .foot .word').click();
+		await page.waitForTimeout(300);
+		const shut = await fronts();
+		say('"mostrar menos" closes the fronts again', JSON.stringify(shut) === JSON.stringify(seenFronts), JSON.stringify(shut));
+	}
+	await page.locator('section.column .today .left .head .word').click();
+	await page.waitForTimeout(200);
+	const proofs = await page.evaluate(() =>
+		[...document.querySelectorAll('section.column .today .left li .sub')].map((n) => n.textContent.replace(/\s+/g, ' ').trim())
+	);
+	say(
+		'"ver" shows each exit with its proof',
+		proofs[0] === 'você respondeu às 11:40 · desfazer' && proofs[1] === 'a feira-app disse que acabou, às 10:05 · desfazer',
+		JSON.stringify(proofs)
+	);
+	const over = await page.evaluate(() => {
+		const t = document.querySelector('section.column .today');
+		return t.scrollHeight - t.clientHeight;
+	});
+	say('open, it still fits the screen', over <= 0, String(over));
+	await page.locator('section.column .today .left li .word').first().click();
+	await page.waitForTimeout(300);
+	const kept = await page.evaluate(() => ({
+		sent: window.__todayKept ?? [],
+		titles: [...document.querySelectorAll('section.column .today .left li .title')].map((n) => n.textContent.trim())
+	}));
+	say(
+		'"desfazer" keeps it his, and it leaves the list',
+		JSON.stringify(kept.sent) === '["l1"]' && JSON.stringify(kept.titles) === '["Trocar o cabo da feira"]',
+		JSON.stringify(kept)
+	);
+	await page.bringToFront();
+	await page.waitForTimeout(3500);
+	const looked = await page.evaluate(() => window.__todaySeen ?? []);
+	say('in front for a while, it counts as his look', looked.length >= 1, JSON.stringify(looked));
+	// The first click of the scene chose k3: the banca's row is another.
+	await page.locator('section.column .today .fronts button.said', { hasText: 'A banca de sábado' }).click();
+	await page.waitForTimeout(300);
+	const picked = await page.evaluate(() => document.querySelector('.sheet-head .name')?.textContent ?? null);
+	const wanted = await page.evaluate(() => window.__sessions.find((s) => s.key === 'k10')?.name ?? null);
+	say('a click on a front chooses its row', !!wanted && picked === wanted, `${picked} / ${wanted}`);
+	await page.close();
+	await todayNotebook(browser, say);
+	await todayNotebook(browser, say, { ...TODAY, timed: [], untimed: TODAY.untimed.slice(0, 2) }, 'few');
+}
+const TODAY_UNTIMED = TODAY.untimed.length;
 
 // The pause (approved sample of 28/11, `pause-sample.html`, with invented names): the button at the
 // right of the rail's foot, the band at the top of the rail, the seal of each row and the veil over a
@@ -2966,6 +3501,261 @@ window.__noteOf = (p) => (p === ${JSON.stringify(NOTE_PATH)} ? ${JSON.stringify(
 	await page.close();
 }
 
+// The Fila lens (his "sim" to the sample of 01/12): the queue of the whole Mac, every text invented.
+const FILA = {
+	classes: [
+		{ class: 'sessao', slots: 3, held: [], waiting: [{ id: 1, key: 'r1', urgency: 'his', secs: 9180, late: true }, { id: 2, key: 'r2', urgency: 'his', secs: 9000, late: true }], why: 'awake' },
+		{ class: 'fundo', slots: 1, held: [{ id: 3, key: 'derivar.oficina', pid: 40, secs: 240 }], waiting: [] },
+		{ class: 'local', slots: 2, held: [{ id: 4, key: null, pid: 41, secs: 65, label: 'pytest', who: 'canteiro-mudas', profile: 'oficina' }], waiting: [{ id: 7, key: null, urgency: 'normal', secs: 20, late: false, label: 'cargo', who: 'estufa-prateleiras', profile: 'oficina' }], why: 'full' },
+		{ class: 'leve', slots: 0, held: [
+			{ id: 5, key: null, pid: 42, secs: 3, label: 'ls', who: 'vitrine-revisao', profile: 'oficina' },
+			{ id: 6, key: null, pid: 43, secs: 492, label: 'python3', who: 'feira-planilha', profile: 'casa' },
+			{ id: 8, key: null, pid: 44, secs: 61, label: 'ssh', who: 'sementes-fornecedora', profile: 'casa' }
+		], waiting: [] }
+	],
+	bare: { count: 3, first: 1, last: 9 }
+};
+
+// The clouds' slide in the engine itself (the review of 02/12: two copies drawn at a fractional
+// step met mid-pixel, and WebKit left that column with 113 of a uniform 128). With the sky.ts the
+// page runs, a uniform layer slid wherever the step falls keeps its whole cover at every column.
+async function cloudSeam(browser, name, say) {
+	const page = await browser.newPage({ viewport, deviceScaleFactor: 2 });
+	page.setDefaultTimeout(8000);
+	await page.addInitScript({ content: STUB });
+	await page.goto(APP, { waitUntil: 'load', timeout: 30000 });
+	const low = await page.evaluate(async () => {
+		const { fillDouble, paintClouds } = await import('/src/lib/sky.ts');
+		const width = 350;
+		const height = 8;
+		const pixels = new Uint8ClampedArray(width * height * 4).map((_, i) => (i % 4 === 3 ? 128 : 255));
+		const doubled = Object.assign(document.createElement('canvas'), { width: 2 * width, height });
+		fillDouble(doubled.getContext('2d'), new ImageData(pixels, width, height));
+		const out = Object.assign(document.createElement('canvas'), { width, height });
+		const context = out.getContext('2d', { willReadFrequently: true });
+		let least = 255;
+		for (const x of [70, 70.35, 70.5, 70.7, 279.9]) {
+			paintClouds(context, doubled, width, height, x);
+			const row = context.getImageData(0, height >> 1, width, 1).data;
+			for (let i = 3; i < row.length; i += 4) least = Math.min(least, row[i]);
+		}
+		return least;
+	});
+	say('the slid clouds keep their whole cover at every column, wherever the step falls', low >= 126, String(low));
+	await page.close();
+}
+
+// The rail's glass (his word of 02/12: the three choices in the settings, so "sem vidro" can be
+// measured on his Mac). There is no approved sample, only the probe's capture side by side: the scene
+// opens the window once per choice, as kept in its layout, and says what the rail draws with it.
+const GLASS_EXPECTED = {
+	blur: (g) => g.filter.includes('blur(34px)') && g.background.includes('0.46'),
+	clear: (g) => g.filter === 'none' && g.background.includes('0.46'),
+	none: (g) => g.filter === 'none' && g.background.includes('rgb(23, 24, 29)')
+};
+
+async function glass(browser, name, say) {
+	for (const choice of Object.keys(GLASS_EXPECTED)) {
+		const page = await browser.newPage({ viewport, deviceScaleFactor: 2 });
+		page.setDefaultTimeout(8000);
+		const kept = JSON.stringify({ railHidden: false, terminalShare: null, glass: choice });
+		await page.addInitScript({ content: `localStorage.setItem('argos.layout', ${JSON.stringify(kept)});${STUB}` });
+		await page.goto(APP, { waitUntil: 'load', timeout: 30000 });
+		await page.waitForSelector('.xterm-screen', { timeout: 60000 });
+		await page.waitForTimeout(600);
+		const seen = await page.evaluate(() => {
+			const rail = document.querySelector('nav.rail');
+			const style = rail ? getComputedStyle(rail) : null;
+			return {
+				mark: rail?.dataset.glass ?? null,
+				filter: style ? style.backdropFilter || style.webkitBackdropFilter || 'none' : null,
+				background: style?.backgroundImage ?? ''
+			};
+		});
+		say(`the rail's glass "${choice}" kept in the layout is the one drawn`, seen.mark === choice && GLASS_EXPECTED[choice](seen), JSON.stringify(seen));
+		const rail = await page.locator('nav.rail').boundingBox();
+		await page.screenshot({ path: `${OUT}/app-${name}-glass-${choice}.png`, clip: rail });
+		await page.close();
+	}
+}
+
+async function fila(browser, name, say) {
+	const page = await browser.newPage({ viewport: { width: 1680, height: 1100 }, deviceScaleFactor: 2 });
+	page.setDefaultTimeout(8000);
+	await page.route('http://localhost:3200/**', (route) =>
+		route.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><title>duck-os</title>' })
+	);
+	await page.addInitScript({ content: `window.__duckosUp = true; window.__queue = ${JSON.stringify(FILA)};${STUB}` });
+	await page.goto(APP, { waitUntil: 'load', timeout: 30000 });
+	await page.waitForSelector('.xterm-screen', { timeout: 60000 });
+	const lenses = await page.evaluate(() => [...document.querySelectorAll('.sheet-head .switch button')].map((b) => b.textContent.trim()));
+	say('the Fila sits between the Pendências and the Terminal', JSON.stringify(lenses.slice(-3)) === JSON.stringify(['Pendências', 'Fila', 'Terminal']), JSON.stringify(lenses));
+	await page.locator('.sheet-head .switch button', { hasText: 'Fila' }).click();
+	await page.waitForSelector('section.column .queue tbody tr', { state: 'visible' });
+	await page.waitForTimeout(400);
+	const seen = await page.evaluate(() => ({
+		frames: document.querySelectorAll('section.column iframe').length,
+		nums: [...document.querySelectorAll('section.column .queue .nums b')].map((n) => n.textContent.trim()),
+		first: [...document.querySelectorAll('section.column .queue tbody tr:first-child td')].map((n) => n.textContent.replace(/\s+/g, ' ').trim()),
+		text: document.querySelector('section.column .queue')?.textContent ?? '',
+		over: (() => {
+			const q = document.querySelector('section.column .queue');
+			return q.scrollWidth - q.clientWidth;
+		})()
+	}));
+	say('no frame of the duck-os', seen.frames === 0, String(seen.frames));
+	say('the numbers: running, waiting, with no queue', JSON.stringify(seen.nums) === JSON.stringify(['5', '3', '3']), JSON.stringify(seen.nums));
+	say('the longest first, with session, profile and program', seen.first.join(' ') === 'feira-planilha casa python3 leve 8 min', JSON.stringify(seen.first));
+	say('the sessions wait as one line', seen.text.includes('2 sessões suas'), seen.text.slice(0, 200));
+	// Every key of the scene's data, and the word pid: none of them reaches the screen.
+	const keys = FILA.classes.flatMap((c) => [...c.held, ...c.waiting]).map((j) => j.key).filter(Boolean);
+	const shownKeys = keys.filter((k) => seen.text.includes(k));
+	say('no key or pid on screen', shownKeys.length === 0 && !/\bpid\b/.test(seen.text), JSON.stringify(shownKeys));
+	say('a routine with no label says so', seen.text.includes('rotina'), '');
+	say('the sessions class reads as sessões', seen.text.includes('sessões20 acordadas') || seen.text.includes('sessões 20 acordadas'), '');
+	say('nothing wider than the column', seen.over <= 0, String(seen.over));
+	const column = await page.locator('section.column').boundingBox();
+	await page.screenshot({ path: `${OUT}/app-${name}-fila.png`, clip: column });
+	await page.close();
+}
+
+// His report of 03/12: a profile whose rail held only the central's plate scrolled on and on into an
+// empty glass. The rail's list never scrolls past its last row, and with nothing to scroll not at all,
+// whatever row was chosen before (the highlight a chosen row leaves behind is drawn, not content).
+const LONG_RAIL = `(session) => [
+	session({ number: 1, name: 'central', central: true, activity: 'working' }),
+	...Array.from({ length: 30 }, (_, i) => session({ number: i + 2, name: 'canteiro-' + (i + 2) }))
+].map((s) => ({ ...s, cwd: '/Users/v/oficina/estufa' }))`;
+
+async function railScroll(browser, name, say) {
+	const page = await browser.newPage({ viewport: { width: 1200, height: 720 }, deviceScaleFactor: 2 });
+	page.setDefaultTimeout(8000);
+	await page.route('http://localhost:3200/**', (route) =>
+		route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: BLANK })
+	);
+	await page.addInitScript({
+		content: `window.__duckosUp = true; window.__rail = ${LONG_RAIL}; window.__profiles = [{ id: 'workspace', root: '/Users/v/oficina', label: 'Oficina' }];${STUB}`
+	});
+	await page.goto(APP, { waitUntil: 'load', timeout: 30000 });
+	await page.waitForSelector('.xterm-screen', { timeout: 60000 });
+	const measure = () =>
+		page.evaluate(() => {
+			const list = document.querySelector('nav.rail .list');
+			const rail = document.querySelector('nav.rail');
+			list.scrollTop = 1e6;
+			const rows = [...list.querySelectorAll('.row[data-key]')];
+			// The list ends at its last child: "Novo grupo" sits under the last row.
+			const last = rows.length ? list.lastElementChild : null;
+			return {
+				rows: rows.length,
+				scroll: list.scrollHeight,
+				client: list.clientHeight,
+				top: list.scrollTop,
+				// How far the end of the scroll lies below the list's last child.
+				past: last ? Math.round(list.getBoundingClientRect().bottom - last.getBoundingClientRect().bottom) : null,
+				rail: rail.scrollHeight - rail.clientHeight
+			};
+		});
+	// Many rows: the last one chosen, the list scrolled to its end stops at that row.
+	await page.click('.list .row[data-key="k31"] .pick');
+	await page.waitForTimeout(800);
+	const full = await measure();
+	say('a long rail scrolls to its last row and no further', full.rows === 30 && full.scroll > full.client && full.past !== null && full.past <= 8 && full.rail === 0, JSON.stringify(full));
+	const box = await page.locator('nav.rail').boundingBox();
+	await page.screenshot({ path: `${OUT}/app-${name}-rail-scroll-long.png`, clip: box });
+	// Every row ends but the central, and the central is chosen: nothing is left to scroll.
+	await page.evaluate(() => {
+		window.__sessions.splice(1);
+		window.__publish();
+	});
+	await page.waitForTimeout(300);
+	await page.click('nav.rail .plate button.head');
+	await page.waitForTimeout(900);
+	const alone = await measure();
+	say('a rail with only the central does not scroll', alone.rows === 0 && alone.scroll === alone.client && alone.top === 0 && alone.rail === 0, JSON.stringify(alone));
+	await page.screenshot({ path: `${OUT}/app-${name}-rail-scroll-alone.png`, clip: box });
+	await page.close();
+}
+
+// The groups of the rail and the title a group's "+" waits for: two groups, each a header with its
+// "+", "Sem grupo" with the rest and "Novo grupo" under the list; a row born by a "+" shows the title
+// Claude Code gave its conversation, in the rail and in the sheet's header; and "Novo grupo" takes
+// several folders at once. Sessions, folders and titles are invented.
+const GROUPS = `[
+	{ id: 'g1', profile: 'workspace', label: 'loja-online', folder: '/Users/v/workspace/loja-online' },
+	{ id: 'g2', profile: 'workspace', label: 'app-entregas', folder: '/Users/v/workspace/app-entregas', folders: ['/Users/v/workspace/api-entregas'] }
+]`;
+const GROUPS_RAIL = `(session) => [
+	session({ number: 1, name: 'central', central: true, activity: 'working' }),
+	session({ number: 2, name: 'corrigir-login-no-safari', title: 'Corrigir login no Safari', activity: 'working', cwd: '/Users/v/workspace/loja-online', group: 'g1' }),
+	session({ number: 3, name: 'vitrine-de-natal', cwd: '/Users/v/workspace/loja-online', group: 'g1' }),
+	session({ number: 4, name: 'rotas-com-chuva', title: 'Rotas do dia com chuva', activity: 'waiting', reason: 'question', cwd: '/Users/v/workspace/app-entregas', group: 'g2' }),
+	session({ number: 5, name: 'mapa-offline', cwd: '/Users/v/workspace/app-entregas', group: 'g2' }),
+	session({ number: 6, name: 'horta-planilha' }),
+	session({ number: 7, name: 'estudo-de-solo', open: false, activity: null, closed_at: 1, pid: null })
+]`;
+const GROUPS_SCREEN = `(s) => s.name === 'corrigir-login-no-safari' ? '\\x1b[2m❯ o login no Safari volta para a tela de entrada depois de 5 min\\x1b[0m\\r\\n\\r\\n\\x1b[36m●\\x1b[0m Read(src/auth/sessao.ts)\\r\\n  \\x1b[2m⎿  Read 84 lines\\x1b[0m\\r\\n\\r\\n\\x1b[36m✶\\x1b[0m Lendo o cookie da sessão… (41s)\\r\\n' : null`;
+
+async function groups(browser, name, say) {
+	const page = await browser.newPage({ viewport: { width: 1440, height: 860 }, deviceScaleFactor: 2 });
+	const errors = [];
+	page.on('pageerror', (e) => errors.push(String(e)));
+	page.setDefaultTimeout(8000);
+	await page.route('http://localhost:3200/**', (route) =>
+		route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: BLANK })
+	);
+	await page.addInitScript({
+		content: `window.__duckosUp = true; window.__rail = ${GROUPS_RAIL}; window.__groups = ${GROUPS}; window.__screenOf = ${GROUPS_SCREEN}; window.__profiles = [{ id: 'workspace', root: '/Users/v/workspace', label: 'Pessoal' }];${STUB}`
+	});
+	await page.goto(APP, { waitUntil: 'load', timeout: 30000 });
+	await page.waitForSelector('.xterm-screen', { timeout: 60000 });
+	await page.click('.list .row[data-key="k2"] .pick');
+	await page.waitForTimeout(900);
+	const seen = await page.evaluate(() => ({
+		headers: [...document.querySelectorAll('.list h2.company-group')].map((h) => h.textContent.trim()),
+		adds: [...document.querySelectorAll('.list .folder-group button.add')].map((b) => b.getAttribute('aria-label')),
+		newGroup: [...document.querySelectorAll('.rail button')].some((b) => b.textContent.trim() === 'Novo grupo'),
+		row: document.querySelector('.list .row[data-key="k2"] .name')?.textContent.trim() ?? null,
+		header: document.querySelector('h1.name')?.textContent.trim() ?? null
+	}));
+	say(
+		'two groups, each with its "+", then "Sem grupo", and "Novo grupo" under the list',
+		JSON.stringify(seen.headers) === JSON.stringify(['loja-online', 'app-entregas', 'Sem grupo']) &&
+			JSON.stringify(seen.adds) === JSON.stringify(['Nova sessão em loja-online', 'Nova sessão em app-entregas']) &&
+			seen.newGroup,
+		JSON.stringify(seen)
+	);
+	say(
+		'a row born by a "+" shows its title in the rail and in the header',
+		seen.row === 'Corrigir login no Safari' && seen.header === 'Corrigir login no Safari',
+		JSON.stringify(seen)
+	);
+	await page.screenshot({ path: `${OUT}/app-${name}-groups-window.png` });
+	await page.locator('nav.rail').screenshot({ path: `${OUT}/app-${name}-groups-rail.png` });
+
+	// "Novo grupo": the picker brings three folders at once; the first is the group's.
+	await page.evaluate(() => {
+		window.__picks = [['/Users/v/workspace/feira', '/Users/v/workspace/feira-api', '/Users/v/workspace/feira-docs']];
+	});
+	await page.locator('nav.rail button', { hasText: 'Novo grupo' }).click();
+	await page.waitForSelector('dialog[open]', { state: 'visible' });
+	await page.locator('dialog[open] button', { hasText: 'Escolher…' }).click();
+	await page.waitForTimeout(400);
+	const sheet = await page.evaluate(() => ({
+		folder: document.querySelector('#group-folder')?.value,
+		label: document.querySelector('#group-label')?.value,
+		more: [...document.querySelectorAll('dialog[open] .more .path')].map((p) => p.textContent)
+	}));
+	say(
+		'"Novo grupo" takes several folders: the first is the group\'s, the name follows it',
+		sheet.folder === '/Users/v/workspace/feira' && sheet.label === 'feira' && sheet.more.length === 2,
+		JSON.stringify(sheet)
+	);
+	await page.screenshot({ path: `${OUT}/app-${name}-groups-new.png` });
+	say('the groups scene throws nothing', errors.length === 0, errors[0] ?? '');
+	await page.close();
+}
+
 for (const [name, type] of [
 	['webkit', webkit],
 	['chromium', chromium]
@@ -2973,7 +3763,7 @@ for (const [name, type] of [
 	const browser = await type.launch();
 	// ONLY=<scene> runs one of the scenes that have a page of their own, and nothing else.
 	if (process.env.ONLY) {
-		const alone = { reading, tabs, terminal, 'terminal-word': takeToShell, 'no-duckos': noDuckos, answer, pieces, 'seal-middle': sealMiddle, 'company-map': companyMap, 'company-ask': companyAsk, 'remote-key': remoteKey, 'new-profile': newProfile, panorama, board, volta, 'old-pages': oldPages, pause, 'doc-tab': docTab };
+		const alone = { reading, tabs, terminal, 'terminal-word': takeToShell, 'no-duckos': noDuckos, answer, pieces, 'seal-middle': sealMiddle, 'company-map': companyMap, 'company-ask': companyAsk, 'remote-key': remoteKey, 'new-profile': newProfile, groups, panorama, board, 'board-narrow': boardNarrow, volta, today, fila, 'old-pages': oldPages, pause, 'doc-tab': docTab, 'cloud-seam': cloudSeam, glass, 'rail-scroll': railScroll };
 		const scene = alone[process.env.ONLY];
 		const say = (what, ok, detail) => check(name, what, ok, detail);
 		try {
@@ -3072,6 +3862,21 @@ for (const [name, type] of [
 		await pause(browser, name, say);
 	} catch (e) {
 		say('pause', false, why(e));
+	}
+	try {
+		await groups(browser, name, say);
+	} catch (e) {
+		say('groups', false, why(e));
+	}
+	try {
+		await cloudSeam(browser, name, say);
+	} catch (e) {
+		say('cloud seam', false, why(e));
+	}
+	try {
+		await glass(browser, name, say);
+	} catch (e) {
+		say('glass', false, why(e));
 	}
 	const bare = await browser.newPage({ viewport, deviceScaleFactor: 1 });
 	const bareErrors = [];

@@ -7,6 +7,7 @@ import { flushSync, mount, tick, unmount } from 'svelte';
 
 import Rail from '../src/lib/components/Rail.svelte';
 import type { ProfileView, SessionView } from '../src/lib/types';
+import type { Glass } from '../src/lib/layout';
 
 const PROFILES: ProfileView[] = [
 	{ id: 'workspace', root: '/h/w', label: 'Pessoal' },
@@ -43,7 +44,7 @@ afterEach(() => {
 });
 
 /** The rail mounted, with a field outside it that stands for the session's terminal and has the keys. */
-function rail(over: { profiles?: ProfileView[]; sessions?: SessionView[]; profile?: string } = {}) {
+function rail(over: { profiles?: ProfileView[]; sessions?: SessionView[]; profile?: string; glass?: Glass } = {}) {
 	const calls = { profile: [] as string[], dismissed: 0, newProfile: 0 };
 	const terminal = document.createElement('textarea');
 	const target = document.createElement('div');
@@ -58,6 +59,7 @@ function rail(over: { profiles?: ProfileView[]; sessions?: SessionView[]; profil
 		profiles: over.profiles ?? PROFILES,
 		notice: null,
 		error: null,
+		glass: over.glass,
 		onSelect: () => {},
 		onProfile: (id: string) => calls.profile.push(id),
 		onDismiss: () => (calls.dismissed += 1),
@@ -442,5 +444,22 @@ describe('the menu of the profiles', () => {
 		await settle();
 		expect(menu()).toBeNull();
 		expect(calls.dismissed).toBe(0);
+	});
+});
+
+describe("the rail's glass", () => {
+	const nav = () => document.querySelector<HTMLElement>('nav.rail');
+
+	test('with no choice the rail is the glass of today', () => {
+		rail();
+		expect(nav()?.dataset.glass).toBe('blur');
+	});
+
+	test('each choice is drawn, and a new one at once', () => {
+		const { props } = rail({ glass: 'clear' });
+		expect(nav()?.dataset.glass).toBe('clear');
+		props.glass = 'none';
+		flushSync();
+		expect(nav()?.dataset.glass).toBe('none');
 	});
 });

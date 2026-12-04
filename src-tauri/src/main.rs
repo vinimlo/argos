@@ -9,7 +9,7 @@ fn main() {
         argos_lib::start_argosd();
         return;
     }
-    // The accounts proxy, at logon too (`ArgosContas`): only for an account that has its queue.
+    // The accounts proxy: only when one lies beside the window, for an account with its queue.
     #[cfg(windows)]
     if std::env::args().nth(1).as_deref() == Some("--contas") {
         argos_lib::start_proxy();

@@ -721,6 +721,7 @@ fn only_the_window_opens_a_row_with_a_posts_name() {
             prompt: None,
             folders: vec![],
             nonce: String::new(),
+            auto_title: false,
         },
     );
     assert_eq!(reply_error(&s.reply(2)).as_deref(), Some(refused));

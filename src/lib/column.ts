@@ -28,6 +28,10 @@ export type ColumnContent =
 	| { kind: 'panorama'; profile: string | null }
 	/** The Volta, drawn by the window from what argosd keeps of his asks (`ColumnVolta`): the rail's profile. */
 	| { kind: 'volta'; profile: string | null }
+	/** The Hoje, drawn by the window from what argosd builds of his day (`ColumnToday`): the rail's profile. */
+	| { kind: 'today'; profile: string | null }
+	/** The Fila, drawn by the window from argosd's work queue (`ColumnQueue`): the whole Mac. */
+	| { kind: 'queue' }
 	/** A picture in a tab, drawn by the window from the bytes the shell reads (`ColumnPicture`). */
 	| { kind: 'picture'; path: string }
 	/** A note in a tab, read by the shell and drawn by the window (`ColumnNote`), with no frame. */
@@ -45,9 +49,11 @@ const line = (text: string): ColumnContent => ({ kind: 'line', text });
 
 /** The lenses of the switch on the sheet's header, in their order; the tabs are a row under it. */
 export const LENSES: { view: Lens; label: string }[] = [
+	{ view: 'today', label: 'Hoje' },
 	{ view: 'panorama', label: 'Panorama' },
 	{ view: 'volta', label: 'Volta' },
 	{ view: 'reading', label: 'Pendências' },
+	{ view: 'queue', label: 'Fila' },
 	{ view: 'terminal', label: 'Terminal' }
 ];
 
@@ -106,11 +112,17 @@ export function columnContent(
 	if (pictureOnScreen(view, document)) return { kind: 'picture', path: (document as ColumnDocument).path };
 	// Nor is a note the shell reads: the duck-os page only for one the shell said is out of reach.
 	if (noteOnScreen(view, document, native)) return { kind: 'note', path: (document as ColumnDocument).path };
+	// The Fila is argosd's own and the whole Mac's: one queue for every profile, no session.
+	if (view === 'queue') return { kind: 'queue' };
 	const profile = session ? profileOf(session) : shown;
 	// The Panorama is the window's own (plan 2026-11-25): it says the duck-os down in its place.
 	if (view === 'panorama') return { kind: 'panorama', profile };
 	// The Volta is argosd's own, as the Terminal: no duck-os answer decides it, and no session.
 	if (view === 'volta') return { kind: 'volta', profile: shown ?? profile };
+	// The Hoje took the Pendências' place in the switch (his "aprovado" of 01/12): argosd's own, as
+	// the Volta, for the rail's profile. The Pendências stay what a session falls back to, and one
+	// menu away (Cmd+Alt+P), until the Hoje holds the fronts too.
+	if (view === 'today') return { kind: 'today', profile: shown ?? profile };
 	if (!duckosUp) return line(view === 'document' ? DOCUMENT_DOWN : DUCKOS_DOWN);
 	if (view === 'document' && document && document.path.startsWith(`${DUCKOS}/`)) {
 		// A page of the duck-os (`argos_core::link` gave its embedded address): framed as it is.

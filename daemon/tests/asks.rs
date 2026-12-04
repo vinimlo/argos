@@ -169,6 +169,7 @@ fn an_opening_prompt_of_another_session_is_not_his() {
         prompt: Some(prompt.into()),
         folders: vec![],
         nonce: String::new(),
+        auto_title: false,
     });
     assert_eq!(reply_error(&reply), None);
     let key = reply_key(&reply).unwrap();

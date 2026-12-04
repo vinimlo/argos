@@ -72,3 +72,70 @@ test('stars stay inside the sky and fade toward the horizon', () => {
 	const low = stars.filter((s) => s.y > 400);
 	expect(low.every((s) => s.a === 0)).toBe(true);
 });
+
+test('the clouds slide a window wide in the time CSS slid them, one canvas pixel per window step', async () => {
+	const { cloudShift } = await import('../src/lib/sky');
+	// 4 px of the window a second: a window 1000 px wide takes 250 s; its canvas, 350 px.
+	expect(cloudShift(0, 350, 1000)).toBe(0);
+	expect(cloudShift(125, 350, 1000)).toBeCloseTo(175, 6);
+	// Past one turn it starts over, never a gap where the row ends.
+	expect(cloudShift(250, 350, 1000)).toBeCloseTo(0, 6);
+	expect(cloudShift(300, 350, 1000)).toBeCloseTo(70, 6);
+});
+
+test('the clouds stay put in a window with no width yet', async () => {
+	const { cloudShift } = await import('../src/lib/sky');
+	expect(cloudShift(10, 350, 0)).toBe(0);
+	expect(cloudShift(10, 0, 1000)).toBe(0);
+});
+
+test('the slide counts only the time the window shows', async () => {
+	const { visibleClock } = await import('../src/lib/sky');
+	const clock = visibleClock();
+	expect(clock.elapsed(500)).toBe(0);
+	clock.start(1000);
+	expect(clock.elapsed(3000)).toBe(2000);
+	clock.stop(3000);
+	// Ten minutes hidden walk nothing.
+	expect(clock.elapsed(603_000)).toBe(2000);
+	clock.start(603_000);
+	expect(clock.elapsed(604_000)).toBe(3000);
+});
+
+test('a slide started twice or stopped twice keeps its count', async () => {
+	const { visibleClock } = await import('../src/lib/sky');
+	const clock = visibleClock();
+	clock.start(0);
+	clock.start(5000);
+	expect(clock.elapsed(6000)).toBe(6000);
+	clock.stop(6000);
+	clock.stop(9000);
+	expect(clock.elapsed(9000)).toBe(6000);
+});
+
+test('a step of the slide is one draw from the doubled layer, never two copies meeting mid-pixel', async () => {
+	const { paintClouds } = await import('../src/lib/sky');
+	const calls: unknown[][] = [];
+	const context = {
+		clearRect: (...a: number[]) => calls.push(['clear', ...a]),
+		drawImage: (...a: unknown[]) => calls.push(['draw', ...a])
+	};
+	const doubled = { width: 700, height: 20 } as unknown as CanvasImageSource;
+	paintClouds(context, doubled, 350, 20, 70.35);
+	expect(calls).toEqual([
+		['clear', 0, 0, 350, 20],
+		['draw', doubled, -70.35, 0]
+	]);
+});
+
+test('the doubled layer is the layer twice, side by side at whole pixels', async () => {
+	const { fillDouble } = await import('../src/lib/sky');
+	const calls: unknown[][] = [];
+	const context = { putImageData: (...a: unknown[]) => calls.push(a) };
+	const layer = { width: 350, height: 20 } as unknown as ImageData;
+	fillDouble(context, layer);
+	expect(calls).toEqual([
+		[layer, 0, 0],
+		[layer, 350, 0]
+	]);
+});

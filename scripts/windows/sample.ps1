@@ -14,6 +14,15 @@ function Must([string] $what) {
   if ($LASTEXITCODE -ne 0) { throw "$what saiu com o codigo $LASTEXITCODE" }
 }
 
+# A value of the user's Run key, or $null when it is not there: the runner's pwsh refuses to read a
+# property an object does not have, so the key is asked by name.
+function RunValue([string] $name) {
+  $run = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
+  if (-not $run) { return $null }
+  $value = $run.PSObject.Properties[$name]
+  if ($value) { $value.Value } else { $null }
+}
+
 # The session keeps the name it was opened with (the window renamed it "claude" from the console
 # title on 26/11).
 function Named([string] $name) {
@@ -58,7 +67,9 @@ $window = Get-ChildItem $dir -Filter '*.exe' | Where-Object { $_.Name -ieq 'argo
 $argosd = Join-Path $dir 'argosd.exe'
 if (-not $window -or -not (Test-Path $argosd)) { throw "a instalacao nao deixou argos.exe e argosd.exe em $dir" }
 Write-Host 'a chave Run:'
-(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run').Argos
+$argosRun = RunValue 'Argos'
+if (-not $argosRun) { throw 'a instalacao nao gravou a chave Run do argosd' }
+$argosRun
 
 Write-Host 'o argosd que o instalador subiu:'
 $up = $false
@@ -76,11 +87,63 @@ if (-not $up) {
   Write-Host 'o argosd em primeiro plano, 8 s:'
   $p = Start-Process -FilePath $argosd -RedirectStandardError (Join-Path $Out 'argosd-err.log') -RedirectStandardOutput (Join-Path $Out 'argosd-out.log') -PassThru
   Start-Sleep -Seconds 8
-  Write-Host "saiu: $($p.HasExited) codigo: $($p.ExitCode)"
+  if ($p.HasExited) { Write-Host "saiu com o codigo $($p.ExitCode)" } else { Write-Host 'segue rodando' }
   Get-Content (Join-Path $Out 'argosd-err.log') -ErrorAction SilentlyContinue
   & $argosd status
   throw 'a janela nao subiu o argosd'
 }
+
+# No accounts proxy in the installer: no proxy or Python folder beside the window, no Run key for it,
+# and nothing on its port even with a queue in place, since the window's --contas finds no proxy.
+function Answers([int] $port) {
+  $client = New-Object System.Net.Sockets.TcpClient
+  try { $client.Connect('127.0.0.1', $port); $true } catch { $false } finally { $client.Dispose() }
+}
+foreach ($gone in 'proxy', 'python') {
+  if (Test-Path (Join-Path $dir $gone)) { throw "a instalacao trouxe a pasta $gone" }
+}
+if (RunValue 'ArgosContas') { throw 'a instalacao gravou a chave Run das contas' }
+$contas = Join-Path $env:USERPROFILE '.argos\contas'
+New-Item -ItemType Directory -Force -Path $contas | Out-Null
+$fila = Join-Path $contas 'politica.json'
+@{ reserva = @{ argos = @() } } | ConvertTo-Json -Depth 4 | Set-Content -Path $fila -Encoding utf8
+Start-Process -FilePath $window.FullName -ArgumentList '--contas'
+Start-Sleep -Seconds 5
+if (Answers 4130) { throw 'algo responde na 4130 sem o proxy' }
+Remove-Item $fila
+Write-Host 'sem proxy de contas: nenhuma pasta dele e nada na 4130'
+
+# An install of the same version over an earlier one, which carried the proxy, runs no old
+# uninstaller: the hooks take its folders away, each by the earlier installer's own file in it, and
+# leave a python folder without that file (his own, in a folder he chose), and argosd comes back.
+function Reinstall {
+  $again = Start-Process -FilePath $Installer -ArgumentList '/S' -PassThru
+  $again.WaitForExit()
+  if ($again.ExitCode -ne 0) { throw "a reinstalacao saiu com o codigo $($again.ExitCode)" }
+  $up = $false
+  foreach ($i in 1..30) {
+    & $argosd status *> $null
+    if ($LASTEXITCODE -eq 0) { $up = $true; break }
+    Start-Sleep -Seconds 1
+  }
+  if (-not $up) { throw 'a reinstalacao nao subiu o argosd de novo' }
+}
+$marks = @{ proxy = 'conta_proxy.py'; python = 'python313._pth' }
+foreach ($gone in 'proxy', 'python') {
+  New-Item -ItemType Directory -Force -Path (Join-Path $dir $gone) | Out-Null
+  Set-Content -Path (Join-Path $dir "$gone\$($marks[$gone])") -Value 'sobra'
+}
+Reinstall
+foreach ($gone in 'proxy', 'python') {
+  if (Test-Path (Join-Path $dir $gone)) { throw "a reinstalacao deixou a pasta $gone" }
+}
+$his = Join-Path $dir 'python'
+New-Item -ItemType Directory -Force -Path $his | Out-Null
+Set-Content -Path (Join-Path $his 'meu.txt') -Value 'dele'
+Reinstall
+if (-not (Test-Path (Join-Path $his 'meu.txt'))) { throw 'a reinstalacao apagou uma pasta python sem a marca' }
+Remove-Item -Recurse -Force $his
+Write-Host 'a reinstalacao tirou as sobras marcadas do proxy, deixou um python sem marca e subiu o argosd'
 
 $work = Join-Path $env:USERPROFILE 'trabalho'
 New-Item -ItemType Directory -Force -Path $work | Out-Null
@@ -115,6 +178,7 @@ function Click([int] $x, [int] $y) {
 }
 function Rect() {
   $p = Get-Process | Where-Object { $_.Path -ieq $window.FullName -and $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+  if (-not $p) { throw 'a janela do Argos nao apareceu' }
   [W.U]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
   $r = New-Object W.U+RECT
   [W.U]::GetWindowRect($p.MainWindowHandle, [ref] $r) | Out-Null

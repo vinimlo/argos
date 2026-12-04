@@ -66,8 +66,8 @@ pub fn start_argosd() {
     client::kickstart();
 }
 
-/// At logon on Windows (the installer's Run key `ArgosContas`): the accounts proxy, when this account
-/// has its queue (`contas`).
+/// The window's `--contas` on Windows: the accounts proxy, when it lies beside the window and this
+/// account has its queue (`contas`).
 #[cfg(windows)]
 pub fn start_proxy() {
     contas::start();

@@ -4,13 +4,52 @@
 
 use argos_core::mail::{
     AWAKE, CLOSED, CROSSES, EMPTY, FAR, MAIL_MAX, Mailbox, NO_DAY, NOT_INSIDE, PAST, REMIND_MAX,
-    RESEND_AFTER, SOON, TOO_LONG, TOO_LONG_TO_OPEN, WAKE_AGAIN, WHEN, Way, accepts, due_ok, fits,
-    home_of, kept, left_with, may_reach, open_folder, opening, ready, remind_at, remind_pair,
-    same_client, set_for, typed, wakes, way,
+    RESEND_AFTER, RETURNED_CUT, RowMail, SOON, TOO_LONG, TOO_LONG_TO_OPEN, WAKE_AGAIN, WHEN, Way,
+    accepts, due_ok, fits, home_of, kept, kept_forked, left_with, may_reach, open_folder, opening,
+    ready, remind_at, remind_pair, returned, returned_off_rail, same_client, set_for, typed, wakes,
+    way,
 };
+use argos_core::{janus::Activity, mail::at_rest};
 
 /// Later than every message of these tests: what came is due.
 const NOW: i64 = 1_000;
+
+/// A path written with `/`, as this system writes it back (`\` on Windows): what `open_folder`
+/// gives is a path of the system it runs on.
+fn native(path: &str) -> String {
+    path.replace('/', std::path::MAIN_SEPARATOR_STR)
+}
+
+/// An `is_dir` that says yes only to `set`, each written with `/`.
+fn there(set: &[&str]) -> impl Fn(&str) -> bool {
+    let set: Vec<String> = set.iter().map(|p| native(p)).collect();
+    move |p: &str| set.iter().any(|s| s == p)
+}
+
+#[test]
+fn what_waits_for_a_row_tells_its_messages_its_due_reminders_and_the_later_ones() {
+    // Review of #287: a due reminder is no message waiting for the row's return, and a reminder
+    // of another row is none of its own.
+    let mut m = Mailbox::default();
+    m.push("k", "obra", "um recado", 10).unwrap();
+    m.remind("k", "obra", "venceu", 10, NOW - 1, "/p").unwrap();
+    m.remind("k", "obra", "amanhã", 10, NOW + 86_400, "/p")
+        .unwrap();
+    m.push("outra", "obra", "de outra", 10).unwrap();
+    m.remind("outra", "obra", "de outra, venceu", 10, NOW - 1, "/p")
+        .unwrap();
+    m.remind("outra", "obra", "de outra, depois", 10, NOW + 60, "/p")
+        .unwrap();
+    assert_eq!(
+        m.row_mail("k", NOW),
+        RowMail {
+            messages: 1,
+            due: 1,
+            later: 1
+        }
+    );
+    assert_eq!(m.row_mail("ninguem", NOW), RowMail::default());
+}
 
 #[test]
 fn two_senders_three_messages_keep_their_order_and_count() {
@@ -120,6 +159,24 @@ fn the_first_message_goes_once_the_row_rests() {
 }
 
 #[test]
+fn a_row_with_a_command_running_behind_it_is_at_rest_for_a_message() {
+    // A row that ended its turn with a command of his still running never came back to a rest
+    // with nothing behind it, and a message or a reminder for it waited until the command ended.
+    // Its prompt is free: the text goes, the box known empty as for anything argos types.
+    assert!(at_rest(Some(Activity::Idle)));
+    assert!(at_rest(Some(Activity::Background)));
+    for busy in [
+        Activity::Working,
+        Activity::Waiting,
+        Activity::Starting,
+        Activity::Unknown,
+    ] {
+        assert!(!at_rest(Some(busy)), "{busy:?}");
+    }
+    assert!(!at_rest(None));
+}
+
+#[test]
 fn the_next_waits_for_a_turn_to_end_after_the_last_one() {
     // Typed at 200: a rest that began at 200 or before is the old one.
     assert!(!ready(true, Some(200), Some(200), 201));
@@ -132,15 +189,193 @@ fn the_next_waits_for_a_turn_to_end_after_the_last_one() {
 #[test]
 fn a_row_asleep_waking_or_with_messages_waiting_takes_the_next_through_the_queue() {
     // (open, asleep, queued, messages waiting)
-    assert_eq!(accepts(false, true, false, 0), Ok(()));
-    assert_eq!(accepts(false, true, true, 0), Ok(()));
+    assert_eq!(accepts(false, true, false, 0, false), Ok(()));
+    assert_eq!(accepts(false, true, true, 0, false), Ok(()));
     // Woken by the first message: the next ones keep the order, behind it.
-    assert_eq!(accepts(true, false, false, 2), Ok(()));
-    assert_eq!(accepts(false, false, true, 1), Ok(()));
+    assert_eq!(accepts(true, false, false, 2, false), Ok(()));
+    assert_eq!(accepts(false, false, true, 1, false), Ok(()));
     // Awake with nothing waiting: SendMessage reaches it.
-    assert_eq!(accepts(true, false, false, 0), Err(AWAKE));
+    assert_eq!(accepts(true, false, false, 0, false), Err(AWAKE));
     // Closed by him, not asleep: nothing would wake it.
-    assert_eq!(accepts(false, false, false, 0), Err(CLOSED));
+    assert_eq!(accepts(false, false, false, 0, false), Err(CLOSED));
+}
+
+#[test]
+fn a_row_whose_conversation_runs_in_claude_codes_background_takes_the_message() {
+    // (open, asleep, queued, messages waiting, forked) — 01/12, 19:29: the central's conversation
+    // went into Claude Code's background, and its window kept the name "central" with an inbox no
+    // turn reads. A SendMessage to that name was held there for good; argosd keeps it instead and
+    // types it into the window, which is attached to the conversation in the background.
+    assert_eq!(accepts(true, false, false, 0, true), Ok(()));
+    // A row closed is not attached to anything, whatever its last conversation did.
+    assert_eq!(accepts(false, false, false, 0, true), Err(CLOSED));
+}
+
+#[test]
+fn a_letter_kept_for_a_conversation_in_the_background_waits_while_the_row_is_not_on_it() {
+    // A letter accepted because the row's window was attached to the conversation in the
+    // background goes to that conversation only. If the worker ended or the window went back to
+    // its own process, the window may show Claude Code's agent view, where the same keys start a
+    // new session: the letter is held, and the next ones are not held behind it.
+    const FORK: &str = "9e3c1a57-2f4b-4e8d-a6c0-1d3f5b7e9a24";
+    const OTHER: &str = "4a6c8e0b-1d3f-4b5d-8f7a-9c1e3b5d7f02";
+    let mut m = Mailbox::default();
+    let held = m
+        .push_for_fork("k", "remetente", "para o fundo", NOW, FORK)
+        .unwrap();
+    assert_eq!(m.next_for("k", NOW, Some(FORK)).map(|l| l.id), Some(held));
+    assert_eq!(m.count_ready("k", NOW, Some(FORK)), 1);
+    for now_on in [None, Some(OTHER)] {
+        assert_eq!(m.next_for("k", NOW, now_on), None);
+        assert_eq!(m.count_ready("k", NOW, now_on), 0);
+    }
+    // A plain letter after it goes on, wherever the window is.
+    let plain = m.push("k", "remetente", "depois", NOW).unwrap();
+    assert_eq!(m.next_for("k", NOW, None).map(|l| l.id), Some(plain));
+    assert_eq!(m.next_for("k", NOW, Some(FORK)).map(|l| l.id), Some(held));
+    // It is kept as it was, and a file of before reads the same.
+    let back = Mailbox::from_json(&m.to_json()).unwrap();
+    assert_eq!(
+        back.first_for("k", NOW).unwrap().fork.as_deref(),
+        Some(FORK)
+    );
+    assert!(!m.to_json().contains("\"fork\":null"));
+}
+
+#[test]
+fn a_letter_kept_for_a_conversation_goes_wherever_the_row_runs_it_and_leaves_once_it_moved_on() {
+    // Review of #271: after a restart, the row resumes the very conversation it was relinked to
+    // (`--resume <fork id>`), in its own window, no longer forked: the letter is ready. Once the
+    // row runs another conversation, the letter can never reach its own: it is stranded, to
+    // leave the queue and go back.
+    const FORK: &str = "9e3c1a57-2f4b-4e8d-a6c0-1d3f5b7e9a24";
+    const OTHER: &str = "4a6c8e0b-1d3f-4b5d-8f7a-9c1e3b5d7f02";
+    let mut m = Mailbox::default();
+    let id = m
+        .push_for_fork("k", "remetente", "para o fundo", NOW, FORK)
+        .unwrap();
+    let plain = m.push("k", "remetente", "comum", NOW).unwrap();
+    assert!(m.stranded("k", Some(FORK)).is_empty());
+    // A row with no conversation known yet (opening) strands nothing.
+    assert!(m.stranded("k", None).is_empty());
+    assert_eq!(
+        m.stranded("k", Some(OTHER))
+            .iter()
+            .map(|l| l.id)
+            .collect::<Vec<_>>(),
+        vec![id]
+    );
+    assert!(m.stranded("outra", Some(OTHER)).is_empty());
+    assert!(m.delivered(id));
+    assert_eq!(m.first_for("k", NOW).map(|l| l.id), Some(plain));
+}
+
+#[test]
+fn a_stranded_letter_goes_back_to_the_row_that_sent_it_or_to_the_central() {
+    use argos_core::mail::{Back, Central, Sender, way_back};
+    // The sender's own row, by its key: open, or asleep (the letter wakes it).
+    for sender in [
+        Sender {
+            open: true,
+            asleep: false,
+        },
+        Sender {
+            open: false,
+            asleep: true,
+        },
+    ] {
+        for central in [Central::Open, Central::Closed, Central::Absent] {
+            assert_eq!(way_back(Some(sender), central), Back::Sender);
+        }
+    }
+    // Closed by him, not asleep: nothing would wake it, so the central hears it.
+    let closed = Sender {
+        open: false,
+        asleep: false,
+    };
+    assert_eq!(way_back(Some(closed), Central::Open), Back::Central);
+    // Gone from the rail, of another profile, or a letter from before the key was kept: never a
+    // row that took the same name since, maybe in a client's folder.
+    assert_eq!(way_back(None, Central::Open), Back::Central);
+    // The central closed for now (its morning renewal, a wait for the hub): the letter waits for
+    // it, never dropped while one will be back.
+    assert_eq!(way_back(Some(closed), Central::Closed), Back::Later);
+    assert_eq!(way_back(None, Central::Closed), Back::Later);
+    // No central in the profile at all: nobody takes it, and the log says so.
+    assert_eq!(way_back(None, Central::Absent), Back::Nowhere);
+    assert_eq!(way_back(Some(closed), Central::Absent), Back::Nowhere);
+}
+
+#[test]
+fn a_letter_keeps_the_key_of_the_row_that_sent_it() {
+    let mut m = Mailbox::default();
+    let id = m.push("k", "remetente", "oi", NOW).unwrap();
+    assert!(m.sign(id, "chave-do-remetente"));
+    assert!(!m.sign(id + 1, "outra"));
+    let back = Mailbox::from_json(&m.to_json()).unwrap();
+    assert_eq!(
+        back.first_for("k", NOW).unwrap().from_key.as_deref(),
+        Some("chave-do-remetente")
+    );
+    // A file from before the key reads the same, with none.
+    let old = Mailbox::from_json(
+        r#"{"next":1,"letters":[{"id":1,"to":"k","from":"remetente","text":"oi","at":1}]}"#,
+    )
+    .unwrap();
+    assert_eq!(old.first_for("k", NOW).unwrap().from_key, None);
+}
+
+#[test]
+fn a_stranded_letter_goes_back_with_its_text() {
+    assert_eq!(
+        returned("remetente", "central", "o lote da volta"),
+        "O recado de remetente para central não foi entregue: ele esperava a conversa de fundo \
+         dela, e ela acabou antes. Se ainda vale, mande de novo. O texto era: o lote da volta"
+    );
+}
+
+#[test]
+fn a_returned_letter_near_the_limit_is_cut_to_fit_and_says_so() {
+    // A letter of up to MAIL_MAX bytes goes back inside a frame: the frame would push it over the
+    // limit, the queue would refuse it, and the letter would reach no one. The quoted text is cut
+    // on a character boundary, at every alignment of a four-byte character, and the cut is said.
+    for pad in 0..4 {
+        let text = format!("{}{}", "a".repeat(pad), "😀".repeat((MAIL_MAX - pad) / 4));
+        let back = returned("remetente", "central", &text);
+        assert!(back.len() <= MAIL_MAX, "pad {pad}: {} bytes", back.len());
+        assert!(
+            back.len() > MAIL_MAX - 4,
+            "pad {pad}: cut more than one character"
+        );
+        let head = returned("remetente", "central", "");
+        let kept = back
+            .strip_prefix(head.as_str())
+            .and_then(|b| b.strip_suffix(RETURNED_CUT))
+            .unwrap_or_else(|| panic!("pad {pad}: no frame or no notice"));
+        assert!(text.starts_with(kept), "pad {pad}");
+        let mut m = Mailbox::default();
+        assert!(m.push("k", "Argos", &back, NOW).is_ok(), "pad {pad}");
+    }
+}
+
+#[test]
+fn a_returned_letter_that_fits_is_not_cut() {
+    let head = returned("remetente", "central", "");
+    let text = "b".repeat(MAIL_MAX - head.len());
+    assert_eq!(
+        returned("remetente", "central", &text),
+        format!("{head}{text}")
+    );
+}
+
+#[test]
+fn a_stopped_send_message_to_a_row_in_the_background_says_where_the_message_went() {
+    assert_eq!(
+        kept_forked("central"),
+        "A conversa da sessão central está no fundo do Claude Code, e um SendMessage a ela fica \
+         retido. O Argos guardou o recado e o digita na janela dela quando ela estiver parada. Não \
+         mande de novo."
+    );
 }
 
 #[test]
@@ -195,16 +430,77 @@ fn a_sleeping_row_with_a_message_is_always_on_its_way_to_the_waves() {
 }
 
 #[test]
-fn a_row_taken_off_the_rail_says_the_messages_that_left_with_it() {
-    // What argosd end and argos_end add: nothing leaves unseen.
-    assert_eq!(left_with(0), None);
+fn a_row_taken_off_the_rail_says_the_messages_that_went_back() {
+    // What argosd end and argos_end add: the messages that waited for it went back, each to its
+    // sender or to the central.
+    assert_eq!(left_with(0, &[]), None);
     assert_eq!(
-        left_with(1).as_deref(),
-        Some("1 recado que esperava por ela saiu com a linha.")
+        left_with(1, &[]).as_deref(),
+        Some("1 recado que esperava por ela foi devolvido.")
     );
     assert_eq!(
-        left_with(3).as_deref(),
-        Some("3 recados que esperavam por ela saíram com a linha.")
+        left_with(3, &[]).as_deref(),
+        Some("3 recados que esperavam por ela foram devolvidos.")
+    );
+}
+
+#[test]
+fn a_message_nobody_takes_back_is_said_with_who_sent_it() {
+    // Review of #286: a message with no sender on the rail and no central open left in silence,
+    // and its sender had been told not to send it again.
+    let lost = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        left_with(0, &lost(&["obra"])).as_deref(),
+        Some("1 recado de obra saiu sem volta: ninguém no trilho o recebe.")
+    );
+    assert_eq!(
+        left_with(2, &lost(&["obra", "horta", "obra"])).as_deref(),
+        Some(
+            "2 recados que esperavam por ela foram devolvidos. 3 recados de obra e horta \
+             saíram sem volta: ninguém no trilho os recebe."
+        )
+    );
+    assert_eq!(
+        left_with(0, &lost(&["a", "b", "c"])).as_deref(),
+        Some("3 recados de a, b e c saíram sem volta: ninguém no trilho os recebe.")
+    );
+}
+
+#[test]
+fn a_message_for_a_row_taken_off_the_rail_goes_back_with_its_text() {
+    assert_eq!(
+        returned_off_rail("remetente", "dorme", "o lote da volta"),
+        "O recado de remetente para dorme não foi entregue: a linha saiu do trilho antes de \
+         acordar. Se ainda vale, mande a outra sessão. O texto era: o lote da volta"
+    );
+}
+
+#[test]
+fn a_message_taken_off_the_rail_near_the_limit_goes_back_cut_to_fit_and_says_so() {
+    // Both ways back quote the whole text inside a frame: off the rail, a message of up to
+    // MAIL_MAX bytes pushed its frame over the limit, and it left with no one to get it (review
+    // of #286). It is cut as a stranded letter is, at every alignment of a four-byte character.
+    let head = returned_off_rail("remetente", "dorme", "");
+    for pad in 0..4 {
+        let text = format!("{}{}", "a".repeat(pad), "😀".repeat((MAIL_MAX - pad) / 4));
+        let back = returned_off_rail("remetente", "dorme", &text);
+        assert!(back.len() <= MAIL_MAX, "pad {pad}: {} bytes", back.len());
+        assert!(
+            back.len() > MAIL_MAX - 4,
+            "pad {pad}: cut more than one character"
+        );
+        let kept = back
+            .strip_prefix(head.as_str())
+            .and_then(|b| b.strip_suffix(RETURNED_CUT))
+            .unwrap_or_else(|| panic!("pad {pad}: no frame or no notice"));
+        assert!(text.starts_with(kept), "pad {pad}");
+        let mut m = Mailbox::default();
+        assert!(m.push("k", "Argos", &back, NOW).is_ok(), "pad {pad}");
+    }
+    let text = "b".repeat(MAIL_MAX - head.len());
+    assert_eq!(
+        returned_off_rail("remetente", "dorme", &text),
+        format!("{head}{text}")
     );
 }
 
@@ -372,7 +668,6 @@ fn the_answer_says_the_day_and_the_hour_on_his_clock() {
 #[test]
 fn a_reminder_opens_in_the_nearest_folder_still_there_never_out_of_its_client_nor_above_home() {
     let home = "/u";
-    let there = |set: &'static [&'static str]| move |p: &str| set.contains(&p);
     // The folder itself, or the nearest one above it that is there.
     let all = there(&[
         "/u/workspace/apps/x",
@@ -381,12 +676,12 @@ fn a_reminder_opens_in_the_nearest_folder_still_there_never_out_of_its_client_no
         "/u",
     ]);
     assert_eq!(
-        open_folder("/u/workspace/apps/x", home, &all).as_deref(),
-        Some("/u/workspace/apps/x")
+        open_folder("/u/workspace/apps/x", home, &all),
+        Some(native("/u/workspace/apps/x"))
     );
     assert_eq!(
-        open_folder("/u/workspace/apps/x/sumiu", home, &all).as_deref(),
-        Some("/u/workspace/apps/x")
+        open_folder("/u/workspace/apps/x/sumiu", home, &all),
+        Some(native("/u/workspace/apps/x"))
     );
     // A client's folder climbs only within that client: never to the folder of them all, nor out.
     let c = "/u/workspace/negocios/clientes/acme-inventada";
@@ -402,8 +697,8 @@ fn a_reminder_opens_in_the_nearest_folder_still_there_never_out_of_its_client_no
         "/u/workspace",
     ]);
     assert_eq!(
-        open_folder(&format!("{c}/app/sumiu"), home, &client).as_deref(),
-        Some(c)
+        open_folder(&format!("{c}/app/sumiu"), home, &client),
+        Some(native(c))
     );
     // A folder of no client never climbs into one, and never above his home.
     assert_eq!(
@@ -411,9 +706,43 @@ fn a_reminder_opens_in_the_nearest_folder_still_there_never_out_of_its_client_no
         None
     );
     assert_eq!(
-        open_folder("/u/sumiu", home, &there(&["/u"])).as_deref(),
-        Some("/u")
+        open_folder("/u/sumiu", home, &there(&["/u"])),
+        Some(native("/u"))
     );
+}
+
+/// On Windows a folder is written with `\` (and a drive): the client fence holds there too.
+#[cfg(windows)]
+#[test]
+fn a_windows_folder_keeps_its_client() {
+    let home = r"C:\u";
+    let c = r"C:\u\workspace\negocios\clientes\acme-inventada";
+    assert_eq!(argos_core::pending::client_of(c), Some("acme-inventada"));
+    assert_eq!(
+        argos_core::pending::client_of(&format!(r"{c}\app")),
+        Some("acme-inventada")
+    );
+    assert_eq!(
+        argos_core::pending::client_of(r"C:\u\workspace\negocios\clientes"),
+        argos_core::pending::client_of("/u/workspace/negocios/clientes")
+    );
+    // A client's folder gone never climbs to the folder of them all, nor out of it.
+    let gone = |p: &str| {
+        [
+            r"C:\u\workspace\negocios\clientes",
+            r"C:\u\workspace",
+            r"C:\u",
+        ]
+        .contains(&p)
+    };
+    assert_eq!(open_folder(&format!(r"{c}\app"), home, &gone), None);
+    assert_eq!(
+        remind_pair(c, r"C:\u\workspace\negocios\clientes\beta"),
+        Err(CROSSES)
+    );
+    assert_eq!(remind_pair(c, r"C:\u\workspace\apps\x"), Err(CROSSES));
+    assert!(!same_client(c, r"C:\u\workspace\apps\x"));
+    assert!(same_client(c, &format!(r"{c}\app")));
 }
 
 // ── review of #249: proofs ──
@@ -422,7 +751,7 @@ fn a_reminder_opens_in_the_nearest_folder_still_there_never_out_of_its_client_no
 fn review249_a_dotdot_folder_never_climbs_to_the_folder_of_all_clients() {
     // The row's folder, as kept, names "acme" before a `..`: its real client is "beta". With beta
     // gone, the climb must not stop at ".../acme/..", which is the folder of all clients.
-    let is_dir = |p: &str| p == "/u/workspace/negocios/clientes/acme/..";
+    let is_dir = there(&["/u/workspace/negocios/clientes/acme/.."]);
     assert_eq!(
         open_folder(
             "/u/workspace/negocios/clientes/acme/../beta/sub",
@@ -435,10 +764,10 @@ fn review249_a_dotdot_folder_never_climbs_to_the_folder_of_all_clients() {
 
 #[test]
 fn a_dotdot_folder_climbs_from_where_it_really_is() {
-    let is_dir = |p: &str| p == "/u/workspace/apps";
+    let is_dir = there(&["/u/workspace/apps"]);
     assert_eq!(
-        open_folder("/u/workspace/apps/x/../y/./z", "/u", &is_dir).as_deref(),
-        Some("/u/workspace/apps")
+        open_folder("/u/workspace/apps/x/../y/./z", "/u", &is_dir),
+        Some(native("/u/workspace/apps"))
     );
 }
 
@@ -459,11 +788,11 @@ fn a_reminder_not_due_is_not_counted_as_a_message_waiting() {
     assert_eq!(m.count_for("k", NOW), 0);
     // So an awake row with only that says AWAKE, and a closed one CLOSED, as with nothing kept.
     assert_eq!(
-        accepts(true, false, false, m.count_for("k", NOW)),
+        accepts(true, false, false, m.count_for("k", NOW), false),
         Err(AWAKE)
     );
     assert_eq!(
-        accepts(false, false, false, m.count_for("k", NOW)),
+        accepts(false, false, false, m.count_for("k", NOW), false),
         Err(CLOSED)
     );
     m.push("k", "c", "agora", 20).unwrap();

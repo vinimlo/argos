@@ -177,7 +177,13 @@ impl Daemon {
                 // A paused row is the pause's: it sleeps after the resume, if it rests.
                 .filter(|r| !inner.is_paused(&r.key))
                 // A row with a message waiting stays awake until it gets it.
-                .filter(|r| !inner.mail.waits_for(&r.key, crate::server::now()))
+                .filter(|r| {
+                    !inner.mail.waits_awake(
+                        &r.key,
+                        crate::server::now(),
+                        r.claude_session_id.as_deref(),
+                    )
+                })
                 .filter_map(|r| {
                     let session = inner.sessions.get(&r.key)?;
                     let row = self.sleep_row(&inner, &r.key, session, false);
@@ -205,7 +211,13 @@ impl Daemon {
                 continue;
             };
             // Asked again under the lock that types: nothing moved in between.
-            if inner.mail.waits_for(&key, crate::server::now())
+            let current = inner
+                .registry
+                .get(&key)
+                .and_then(|r| r.claude_session_id.clone());
+            if inner
+                .mail
+                .waits_awake(&key, crate::server::now(), current.as_deref())
                 || inner.is_paused(&key)
                 || !sleep::sleeps_after(
                     &self.sleep_row(&inner, &key, &session, false),
@@ -305,10 +317,42 @@ impl Daemon {
                 .into()),
             Some(false) => Err(NOT_ASLEEP.into()),
             Some(true) => {
-                self.queue_resumes(vec![key.to_string()]);
+                self.queue_calls(vec![key.to_string()]);
                 Ok(())
             }
         }
+    }
+
+    /// `argos_unqueue`: a row of its profile waiting in the queue of the waves, asked by the
+    /// session `by` from inside itself, leaves it and stays closed on the rail, with what was
+    /// kept for it.
+    pub(crate) fn unqueue(
+        &self,
+        client: &Client,
+        fd: Conn<'_>,
+        key: &str,
+        by: &str,
+    ) -> Result<(), String> {
+        self.reaching(client, fd, key, by)?;
+        let mut inner = lock(&self.inner);
+        let r = inner
+            .registry
+            .get(key)
+            .cloned()
+            .ok_or(argos_core::registry::RegistryError::Unknown.message())?;
+        if r.central {
+            return Err(argos_core::queue::CENTRAL_STAYS.into());
+        }
+        if r.closed_at.is_none() || !inner.waves.take(key) {
+            return Err(argos_core::queue::not_queued(&r.name));
+        }
+        inner
+            .registry
+            .unqueue(key)
+            .map_err(|e| e.message().to_string())?;
+        eprintln!("argosd: sessão {} saiu da fila das ondas", r.number);
+        self.changed(&mut inner);
+        Ok(())
     }
 }
 

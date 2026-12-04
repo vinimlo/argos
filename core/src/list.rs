@@ -150,6 +150,8 @@ mod tests {
             mail: 0,
             empty: false,
             paused: None,
+            group: None,
+            title: None,
         }
     }
 

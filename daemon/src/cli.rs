@@ -315,11 +315,16 @@ impl Conn {
 
     /// No background process is 3, another version 4.
     fn connect(home: &Path) -> Result<Conn, Fail> {
+        Conn::connect_within(home, ANSWER_WITHIN)
+    }
+
+    /// The same, with `within` for each answer.
+    fn connect_within(home: &Path, within: Duration) -> Result<Conn, Fail> {
         let Ok(writer) = crate::transport::connect(&socket_path(home)) else {
             return Err(Fail::said(3, NOT_RUNNING));
         };
         let reader = writer
-            .set_read_timeout(Some(ANSWER_WITHIN))
+            .set_read_timeout(Some(within))
             .and_then(|()| writer.try_clone())
             .map_err(|e| Fail::io(&e))?;
         let mut conn = Conn {
@@ -353,6 +358,31 @@ impl Conn {
             Message::Reply {
                 id: i, error, key, ..
             } if *i == id => Some((error.clone(), key.clone())),
+            _ => None,
+        })
+    }
+
+    /// Sends a dismiss and returns its reply's error, how many of the row's messages went back,
+    /// and who sent each one nobody took.
+    fn dismissed(
+        &mut self,
+        id: u64,
+        request: Request,
+    ) -> io::Result<(Option<String>, u32, Vec<String>)> {
+        self.writer
+            .write_all(proto::encode(&ClientLine { id, request }).as_bytes())?;
+        self.until(|m| match m {
+            Message::Reply {
+                id: i,
+                error,
+                mail_left,
+                mail_lost,
+                ..
+            } if *i == id => Some((
+                error.clone(),
+                mail_left.unwrap_or(0) as u32,
+                mail_lost.clone().unwrap_or_default(),
+            )),
             _ => None,
         })
     }
@@ -471,8 +501,12 @@ pub fn open(home: &Path, args: &[String]) -> ExitCode {
     let is_post = |n: &str| argos_core::company::is_post_anywhere(&company, n);
     let free = free.then_some(&is_post as &dyn Fn(&str) -> bool);
     match create(home, &name, &cwd, resume, prompt, free, folders) {
-        Ok((_, key)) => {
-            println!("{key}");
+        Ok((name, key)) => {
+            // Asked from inside a session, it may wait its turn in the queue.
+            match argos_core::queue::queued_ahead(&key) {
+                Some(ahead) => println!("{}", argos_core::queue::queued_text(&name, ahead)),
+                None => println!("{key}"),
+            }
             ExitCode::SUCCESS
         }
         Err(fail) => fail.exit(),
@@ -867,14 +901,25 @@ pub(crate) fn create(
     let mut conn = Conn::connect(home)?;
     let mut name = name.to_string();
     // With `free`, a name in use gets a number, and a name `free` says is reserved (a post's, for
-    // `argos_open`) counts as in use, so the free name is never one.
+    // `argos_open`) counts as in use, so the free name is never one. A new session waiting in the
+    // queue holds its name too.
     if let Some(reserved) = free {
-        let names: Vec<String> = conn
+        let mut names: Vec<String> = conn
             .sessions()
             .map_err(|e| Fail::io(&e))?
             .into_iter()
             .map(|v| v.name)
             .collect();
+        if let Ok((classes, _)) = queue_view(home) {
+            names.extend(classes.iter().flat_map(|c| {
+                let held = c.held.iter().filter_map(|h| h.key.as_deref());
+                let waiting = c.waiting.iter().filter_map(|w| w.key.as_deref());
+                held.chain(waiting)
+                    .filter_map(argos_core::queue::opening)
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            }));
+        }
         name = free_name(&name, |n| names.iter().any(|t| t == n) || reserved(n))
             .ok_or_else(|| Fail::said(1, "O trilho está cheio: tire uma sessão fechada."))?;
     }
@@ -885,6 +930,7 @@ pub(crate) fn create(
         prompt,
         folders,
         nonce: String::new(),
+        auto_title: false,
     };
     match conn.reply(2, create) {
         Ok((None, Some(key))) => Ok((name, key)),
@@ -977,6 +1023,22 @@ pub(crate) fn wake(home: &Path, key: &str, by: &str) -> Result<usize, Fail> {
     Ok(rail.iter().filter(|s| s.queued && s.key != key).count() + 1)
 }
 
+/// A row waiting in the queue of the waves out of it, closed on the rail, asked by the session `by`.
+pub(crate) fn unqueue(home: &Path, key: &str, by: &str) -> Result<(), Fail> {
+    let mut conn = Conn::connect(home)?;
+    match conn.request(
+        2,
+        Request::Unqueue {
+            key: key.to_string(),
+            by: by.to_string(),
+        },
+    ) {
+        Ok(None) => Ok(()),
+        Ok(Some(error)) => Err(Fail::said(1, error)),
+        Err(e) => Err(Fail::io(&e)),
+    }
+}
+
 /// A message for a sleeping row, from the session `by`, which argosd checks speaks from inside
 /// itself and whose name signs the message.
 pub(crate) fn send(
@@ -985,6 +1047,7 @@ pub(crate) fn send(
     by: &str,
     text: &str,
     due: Option<i64>,
+    his: bool,
 ) -> Result<(), Fail> {
     let mut conn = Conn::connect(home)?;
     match conn.request(
@@ -994,6 +1057,7 @@ pub(crate) fn send(
             by: by.to_string(),
             text: text.to_string(),
             due,
+            his,
         },
     ) {
         Ok(None) => Ok(()),
@@ -1073,16 +1137,17 @@ pub(crate) fn end_session(
             return Err(Fail::said(1, format!("{} não fechou.", session.name)));
         }
     }
-    match conn.request(9, Request::Dismiss { key, force }) {
-        Ok(None) => Ok(match argos_core::mail::left_with(session.mail) {
+    match conn.dismissed(9, Request::Dismiss { key, force }) {
+        // What argosd says went back and what nobody took, not the count before it left.
+        Ok((None, back, lost)) => Ok(match argos_core::mail::left_with(back, &lost) {
             Some(left) => format!("{}\n{left}", ended_line(&session)),
             None => ended_line(&session),
         }),
         // The session closed here: say it, before why the row stays.
-        Ok(Some(error)) if session.open => {
+        Ok((Some(error), _, _)) if session.open => {
             Err(Fail::said(1, format!("{}\n{error}", ended_line(&session))))
         }
-        Ok(Some(error)) => Err(Fail::said(1, error)),
+        Ok((Some(error), _, _)) => Err(Fail::said(1, error)),
         Err(e) => Err(Fail::io(&e)),
     }
 }
@@ -1314,10 +1379,12 @@ pub fn send_from_session(home: &Path, args: &[String]) -> ExitCode {
         }
     };
     // argosd checks that this process is inside the session `by`: the argument is never trusted.
-    match send(home, &to.key, &from.key, &text, None) {
+    match send(home, &to.key, &from.key, &text, None, false) {
         Ok(()) => {
             if to.paused.is_some() {
                 println!("{}", argos_core::pause::kept(&to.name));
+            } else if to.open && to.forked {
+                println!("{}", argos_core::mail::kept_forked(&to.name));
             } else {
                 println!("{}", argos_core::mail::kept(&to.name));
             }
@@ -1743,22 +1810,38 @@ pub const GAVE_UP: u8 = 75;
 const VAGA_RECONNECT: Duration = Duration::from_secs(60);
 /// How often a waiting `vaga` looks at its clock between messages.
 const VAGA_TICK: Duration = Duration::from_secs(1);
-const VAGA_USAGE: &str =
-    "uso: argosd vaga <classe> [--chave K] [--ele] [--desiste <min>] -- <comando> [args…]";
+/// How long a `leve` ask gives argosd, from the connection to the slot. A leve slot never waits
+/// for another (no cap): an argosd that takes longer hangs, and the command runs with no slot,
+/// counted as with no argosd. Every agent command asks one, so a hung argosd costs this, once.
+const LEVE_WITHIN: Duration = Duration::from_secs(2);
+const VAGA_USAGE: &str = "uso: argosd vaga <classe> [--chave K] [--ele] [--desiste <min>] \
+     [--rotulo P] -- <comando> [args…]\n     argosd vaga <classe> --segura [<pid>] [--ele] \
+     [--desiste <min>] [--rotulo P]";
+/// What a held slot's wait says when it gives up: the agent reads it in its command's output.
+const FULL_HOLD: &str = "fila cheia; rode em segundo plano ou tente depois";
+/// The file of the commands that ran with no argosd: one line of the time of each, never the
+/// command (`argos_core::queue::Bare`).
+pub const BARE_FILE: &str = "sem-fila.log";
 
 struct VagaArgs {
     class: String,
     key: Option<String>,
     his: bool,
     give_up: Option<Duration>,
+    label: Option<String>,
+    /// `--segura [<pid>]`: the slot is lent to that process, or with no pid to this one's parent
+    /// (the shell that runs the command next), and nothing runs here.
+    hold: Option<Hold>,
     command: Vec<String>,
 }
 
 fn vaga_args(args: &[String]) -> Option<VagaArgs> {
-    let split = args.iter().position(|a| a == "--")?;
-    let (head, command) = (&args[..split], &args[split + 1..]);
+    let (head, command) = match args.iter().position(|a| a == "--") {
+        Some(split) => (&args[..split], &args[split + 1..]),
+        None => (args, &args[args.len()..]),
+    };
     let (class, mut rest) = head.split_first()?;
-    if command.is_empty() || class.starts_with('-') {
+    if class.starts_with('-') {
         return None;
     }
     let mut out = VagaArgs {
@@ -1766,6 +1849,8 @@ fn vaga_args(args: &[String]) -> Option<VagaArgs> {
         key: None,
         his: false,
         give_up: None,
+        label: None,
+        hold: None,
         command: command.to_vec(),
     };
     while let Some((flag, more)) = rest.split_first() {
@@ -1777,6 +1862,21 @@ fn vaga_args(args: &[String]) -> Option<VagaArgs> {
                 out.key = Some(key.clone()).filter(|k| !k.is_empty());
                 rest = more;
             }
+            "--rotulo" => {
+                let (label, more) = rest.split_first()?;
+                out.label = Some(label.clone()).filter(|l| !l.is_empty());
+                rest = more;
+            }
+            "--segura" => {
+                let pid = rest
+                    .first()
+                    .and_then(|p| p.parse::<u32>().ok())
+                    .filter(|p| *p > 0);
+                out.hold = Some(pid.map_or(Hold::Parent, Hold::Pid));
+                if pid.is_some() {
+                    rest = &rest[1..];
+                }
+            }
             "--desiste" => {
                 let (min, more) = rest.split_first()?;
                 let min: u64 = min.parse().ok().filter(|m| *m > 0)?;
@@ -1786,15 +1886,42 @@ fn vaga_args(args: &[String]) -> Option<VagaArgs> {
             _ => return None,
         }
     }
+    // A held slot runs nothing here; any other slot runs its command. A held slot takes no key:
+    // its shell runs the command right after, so joining a ticket that waits would run it with
+    // no slot.
+    let runs = args.iter().any(|a| a == "--");
+    if out.hold.is_some() == runs
+        || (runs && out.command.is_empty())
+        || (out.hold.is_some() && out.key.is_some())
+    {
+        return None;
+    }
     Some(out)
+}
+
+/// Whom a held slot is lent to.
+#[derive(Clone, Copy)]
+enum Hold {
+    Pid(u32),
+    /// The process that started this `vaga`: the shell of the agent's command.
+    Parent,
+}
+
+impl Hold {
+    fn pid(self) -> u32 {
+        match self {
+            Hold::Pid(pid) => pid,
+            Hold::Parent => crate::platform::parent_id(),
+        }
+    }
 }
 
 enum Waited {
     Granted(Conn, u64),
     Joined,
-    Refused(String),
     GaveUp,
-    /// No queue to wait in: no argosd, another version, or one that does not know the queue.
+    /// No queue to wait in: no argosd, another version, or one that does not know the queue or
+    /// this class.
     NoQueue(String),
     /// The connection dropped while waiting.
     Lost,
@@ -1805,40 +1932,59 @@ enum Waited {
 /// back and exits with the command's code (a signal is 128 + its number). A repeat of the same
 /// key already waiting exits 0 without running; a give-up exits 75. With no argosd, or one that
 /// does not know the queue, it says so in a line and runs the command anyway: the queue never
-/// stops a job.
+/// stops a job. With `--segura`, a run exits 0, or 75 on a give-up and 2 on a wrong call: the
+/// shell stops its command only on those (`|| exit 75`), and a refusal lets it run.
+/// A `leve` ask waits for argosd at most `LEVE_WITHIN`, then runs as with no argosd.
 pub fn vaga(home: &Path, args: &[String]) -> ExitCode {
     let Some(a) = vaga_args(args) else {
         eprintln!("{VAGA_USAGE}");
         return ExitCode::from(2);
     };
+    // The class is this binary's to judge: then a refusal from argosd can only be one of before
+    // that class, and the command runs as with no argosd (fail-open).
+    let class = match argos_core::queue::Class::for_vaga(&a.class) {
+        Ok(class) => class,
+        Err(why) => {
+            eprintln!("argosd vaga: {why}");
+            return ExitCode::from(2);
+        }
+    };
+    let quick = (class == argos_core::queue::Class::Leve).then(|| Instant::now() + LEVE_WITHIN);
     let deadline = a.give_up.map(|d| Instant::now() + d);
     let mut lost_since: Option<Instant> = None;
     loop {
-        match vaga_wait(home, &a, deadline) {
-            Waited::Granted(conn, ticket) => return vaga_run(conn, ticket, &a.command),
+        match vaga_wait(home, &a, deadline, quick) {
+            Waited::Granted(conn, ticket) => match a.hold {
+                Some(hold) => return vaga_hold(conn, ticket, hold.pid()),
+                None => return vaga_run(conn, ticket, &a.command),
+            },
             Waited::Joined => {
                 let key = a.key.as_deref().unwrap_or("");
                 eprintln!("argosd vaga: já na fila ({key})");
                 return ExitCode::SUCCESS;
             }
-            Waited::Refused(why) => {
-                eprintln!("argosd vaga: {why}");
-                return ExitCode::from(2);
-            }
             Waited::GaveUp => {
                 let min = a.give_up.map_or(0, |d| d.as_secs() / 60);
-                eprintln!("argosd vaga: desisti depois de {min} min na fila");
+                if a.hold.is_some() {
+                    eprintln!("argosd vaga: {FULL_HOLD} (esperei {min} min)");
+                } else {
+                    eprintln!("argosd vaga: desisti depois de {min} min na fila");
+                }
                 return ExitCode::from(GAVE_UP);
             }
-            Waited::NoQueue(why) if lost_since.is_none() => {
+            Waited::NoQueue(why) if lost_since.is_none() || quick.is_some() => {
                 eprintln!("argosd sem fila ({why}); rodo sem vaga.");
-                return run_bare(&a.command);
+                return bare(home, &a);
+            }
+            Waited::Lost if quick.is_some() => {
+                eprintln!("argosd sem fila (a conexão caiu); rodo sem vaga.");
+                return bare(home, &a);
             }
             Waited::NoQueue(_) | Waited::Lost => {
                 let since = *lost_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= VAGA_RECONNECT {
                     eprintln!("argosd sem fila (a conexão caiu e não voltou); rodo sem vaga.");
-                    return run_bare(&a.command);
+                    return bare(home, &a);
                 }
                 std::thread::sleep(Duration::from_secs(2));
             }
@@ -1846,8 +1992,15 @@ pub fn vaga(home: &Path, args: &[String]) -> ExitCode {
     }
 }
 
-fn vaga_wait(home: &Path, a: &VagaArgs, deadline: Option<Instant>) -> Waited {
-    let mut conn = match Conn::connect(home) {
+/// `quick`, a leve ask's limit: past it, argosd hangs, and there is no queue.
+fn vaga_wait(
+    home: &Path,
+    a: &VagaArgs,
+    deadline: Option<Instant>,
+    quick: Option<Instant>,
+) -> Waited {
+    let answer = quick.map_or(ANSWER_WITHIN, |_| LEVE_WITHIN);
+    let mut conn = match Conn::connect_within(home, answer) {
         Ok(conn) => conn,
         Err(f) => return Waited::NoQueue(f.text),
     };
@@ -1855,6 +2008,7 @@ fn vaga_wait(home: &Path, a: &VagaArgs, deadline: Option<Instant>) -> Waited {
         class: a.class.clone(),
         key: a.key.clone(),
         his: a.his,
+        label: a.label.clone(),
     };
     let sent = conn
         .writer
@@ -1871,6 +2025,12 @@ fn vaga_wait(home: &Path, a: &VagaArgs, deadline: Option<Instant>) -> Waited {
     }
     let mut partial = Partial::default();
     loop {
+        if quick.is_some_and(|q| Instant::now() >= q) {
+            return Waited::NoQueue(format!(
+                "o argosd não deu a vaga leve em {} s",
+                LEVE_WITHIN.as_secs()
+            ));
+        }
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Waited::GaveUp;
         }
@@ -1887,14 +2047,7 @@ fn vaga_wait(home: &Path, a: &VagaArgs, deadline: Option<Instant>) -> Waited {
                 id: 2,
                 error: Some(error),
                 ..
-            }) if error == crate::server::BAD_REQUEST => {
-                return Waited::NoQueue("o argosd de pé não conhece a fila".into());
-            }
-            Ok(Message::Reply {
-                id: 2,
-                error: Some(error),
-                ..
-            }) => return Waited::Refused(error),
+            }) => return Waited::NoQueue(old_queue(&error)),
             Ok(Message::Reply { id: 2, key, .. }) => {
                 return match key.as_deref() {
                     Some(crate::jobs::JOINED) => Waited::Joined,
@@ -1946,6 +2099,61 @@ fn vaga_run(conn: Conn, ticket: u64, command: &[String]) -> ExitCode {
     exit_of(status)
 }
 
+/// Why an argosd refused a class this binary knows: one of before the queue, or of before the
+/// class.
+fn old_queue(error: &str) -> String {
+    if error == crate::server::BAD_REQUEST {
+        "o argosd de pé não conhece a fila".into()
+    } else {
+        format!("o argosd de pé é de antes desta classe: {error}")
+    }
+}
+
+/// A granted slot lent to `pid`, a process that is not ours (the shell of an agent's command): its
+/// pid to argosd, and out. The slot is the process's until it is gone (argosd's reap); the reply is
+/// read first, so the slot has its pid before this connection drops.
+fn vaga_hold(mut conn: Conn, ticket: u64, pid: u32) -> ExitCode {
+    let line = proto::encode(&ClientLine {
+        id: 3,
+        request: Request::VagaStarted { ticket, pid },
+    });
+    if conn.writer.write_all(line.as_bytes()).is_err() {
+        eprintln!("argosd vaga: a conexão caiu antes de dizer o pid; a vaga volta.");
+        return ExitCode::SUCCESS;
+    }
+    let said = conn.until(|m| match m {
+        Message::Reply { id: 3, error, .. } => Some(error.clone()),
+        _ => None,
+    });
+    // A refusal lets the command run: the shell stops it only on a give-up.
+    if let Ok(Some(why)) = said {
+        eprintln!("argosd vaga: {why}; rodo sem vaga.");
+    }
+    ExitCode::SUCCESS
+}
+
+/// With no queue: one line of the time in the file of the commands that ran with no argosd (the
+/// file only where argos lives, never the command), then the command alone, or nothing for a held
+/// slot, whose command runs right after this.
+fn bare(home: &Path, a: &VagaArgs) -> ExitCode {
+    if home.is_dir() {
+        use crate::platform::PrivateMode;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let _ = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .private_mode(0o600)
+            .open(home.join(BARE_FILE))
+            .and_then(|mut f| f.write_all(format!("{now}\n").as_bytes()));
+    }
+    if a.hold.is_some() {
+        return ExitCode::SUCCESS;
+    }
+    run_bare(&a.command)
+}
+
 /// The command alone, with no slot.
 fn run_bare(command: &[String]) -> ExitCode {
     match std::process::Command::new(&command[0])
@@ -1979,7 +2187,15 @@ fn exit_of(status: io::Result<std::process::ExitStatus>) -> ExitCode {
 }
 
 /// The work queue as argosd has it now.
-pub(crate) fn queue_view(home: &Path) -> Result<Vec<argos_core::queue::ClassView>, Fail> {
+pub(crate) fn queue_view(
+    home: &Path,
+) -> Result<
+    (
+        Vec<argos_core::queue::ClassView>,
+        Option<argos_core::queue::Bare>,
+    ),
+    Fail,
+> {
     let mut conn = Conn::connect(home)?;
     conn.writer
         .write_all(
@@ -1991,7 +2207,7 @@ pub(crate) fn queue_view(home: &Path) -> Result<Vec<argos_core::queue::ClassView
         )
         .map_err(|e| Fail::io(&e))?;
     conn.until(|m| match m {
-        Message::Queue { classes } => Some(classes.clone()),
+        Message::Queue { classes, bare } => Some((classes.clone(), *bare)),
         _ => None,
     })
     .map_err(|e| Fail::io(&e))
@@ -2000,8 +2216,11 @@ pub(crate) fn queue_view(home: &Path) -> Result<Vec<argos_core::queue::ClassView
 /// `fila`: every class of the work queue, what holds its slots and what waits; exit 0.
 pub fn fila(home: &Path) -> ExitCode {
     match queue_view(home) {
-        Ok(classes) => {
+        Ok((classes, bare)) => {
             print!("{}", argos_core::queue::render(&classes));
+            if let Some(bare) = bare {
+                print!("{}", argos_core::queue::render_bare(&bare));
+            }
             ExitCode::SUCCESS
         }
         Err(f) => f.exit(),

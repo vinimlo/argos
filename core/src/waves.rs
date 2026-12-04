@@ -116,3 +116,40 @@ pub enum Kind {
     Front,
     Rest,
 }
+
+/// Whether a closed row that may come back goes into a "Retomar todas": `back`, closed by the
+/// restart this life began with (`Registry::after_restart`), and `older`, the request asking for
+/// the rows closed before it too.
+pub fn resume_all_takes(back: bool, older: bool) -> bool {
+    back || older
+}
+
+/// What a refused answer to a Retomar todas's note hears: the note is of another life of argosd,
+/// of another profile, or its rows changed since (one closed, one opened, one left the rail).
+pub const OLDER_CHANGED: &str = "As sessões de fora mudaram desde a nota: nada entrou na fila. \
+     Retomar todas de novo mostra a conta de agora.";
+
+/// The closed rows a plain Retomar todas left out and counted, as argosd keeps them until the
+/// next one: `id` goes in the reply (`older_offer`), and only a request that sends it back brings
+/// them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OlderOffer {
+    pub id: String,
+    /// The profile of a `ResumeProfile`; none for a `ResumeAll`.
+    pub profile: Option<String>,
+    /// Their keys, sorted.
+    pub keys: Vec<String>,
+}
+
+/// Whether a request sending `asked` for `profile` answers the offer argosd kept, with the rows a
+/// Retomar todas would leave out `now` (their keys, sorted): the same offer, the same profile and
+/// the same rows. On 01/12 the note of 23:04 outlived the 05:29 restart on the rail (review of
+/// #282), and a count of 3 could bring 11.
+pub fn older_answers(
+    offer: Option<&OlderOffer>,
+    asked: &str,
+    profile: Option<&str>,
+    now: &[String],
+) -> bool {
+    offer.is_some_and(|o| o.id == asked && o.profile.as_deref() == profile && o.keys == now)
+}

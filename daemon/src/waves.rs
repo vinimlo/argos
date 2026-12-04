@@ -1,17 +1,23 @@
 //! The `sessao` class of the work queue (`argos_core::queue`, `argos_core::waves`): the rows of a
 //! "Retomar todas", the ones `argos_wake` and a message wake, and the chiefs the start opens wait
-//! in it, served at every Janus tick and right after they ask. The next one starts only when fewer
+//! in it, served at every Janus tick and right after they ask, and so does a new session one
+//! session asks for (`argos_open`), never one he opens. The next one starts only when fewer
 //! than three are starting (whatever opened them: his click, the centrals, a wave), fewer than 20
-//! are awake, and memory has room: the level, the compressor and the swap. The central never waits.
+//! are awake (only for a row of a "Retomar todas" and a chief: not for a row the restart closed,
+//! `Record::back`, nor for one a wake, a message, a reminder or a talk called, `queue_calls`), and
+//! memory has room: the level, the compressor and the swap. The central never waits.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use argos_core::company;
+use argos_core::launch::{PROMPT_MAX, PROMPT_TOO_LONG};
 use argos_core::queue::{self, Ask, Asked, Class, Urgency};
+use argos_core::registry::RegistryError;
 use argos_core::waves::{self, GROWTH_WINDOW_MS, Kind, Memory, Record};
 
-use crate::server::{Daemon, Inner};
+use crate::server::{Client, Daemon, Inner};
 use crate::session::lock;
 
 /// What a granted ticket of the `sessao` class starts.
@@ -21,6 +27,20 @@ pub(crate) enum Start {
     Resume(String),
     /// A sector's chief, at the start of argosd or out of a pause.
     Chief { profile: String, sector: String },
+    /// A new session one session asked for (`argos_open`), whole: nothing is on the rail until
+    /// its turn, so a fall of argosd leaves no row with a conversation that never began.
+    Born(Birth),
+}
+
+/// What a new session asked from inside another needs to be born.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Birth {
+    pub(crate) name: String,
+    pub(crate) cwd: String,
+    pub(crate) folders: Vec<String>,
+    pub(crate) prompt: Option<String>,
+    /// The row that asked, for the book of asks and the company (its task, when it is a post's).
+    pub(crate) asker: String,
 }
 
 #[derive(Default)]
@@ -42,9 +62,21 @@ pub(crate) struct Waves {
     serving: bool,
     /// The waves so far in this life, for the log.
     wave: u32,
+    /// The older rows the last plain Retomar todas left out and counted, until the next one: a
+    /// second request brings them only by this offer (`waves::older_answers`). None in a new life.
+    pub(crate) older_offer: Option<waves::OlderOffer>,
+    /// The offers so far in this life, for their ids.
+    pub(crate) offers: u64,
     /// Chiefs wait while empresa.json does not read: said once, until it reads again.
     power_unread: bool,
+    /// What each granted `Start::Born` ticket became, by ticket id, the last `BIRTHS_KEPT`: the
+    /// row it was born as, or why it was not. The asker hears that row, never one found by its
+    /// name.
+    births: VecDeque<(u64, Result<String, String>)>,
 }
+
+/// How many births `Waves::births` keeps for the askers to read.
+const BIRTHS_KEPT: usize = 64;
 
 impl Waves {
     /// Whether this serve runs: not when nothing waits, nor while another serve runs.
@@ -101,7 +133,33 @@ impl Waves {
         }
     }
 
-    /// Asks for a start; a repeat of one already waiting (the same key) adds nothing.
+    /// A row already waiting that a message, a due reminder or a talk calls: its ticket goes
+    /// past the 20 awake (`Ask::called`). False when it does not wait: a call starts nothing here.
+    pub(crate) fn call(&mut self, key: &str) -> bool {
+        if !self.queued(key) {
+            return false;
+        }
+        let mut ask = Ask::job(Class::Sessao, Some(key), Urgency::His);
+        ask.called = true;
+        self.queue.ask(ask, now_ms());
+        true
+    }
+
+    /// What the ticket `id` became: its row, or why it was not born.
+    fn was_born(&mut self, id: u64, born: Result<String, String>) {
+        self.births.push_back((id, born));
+        while self.births.len() > BIRTHS_KEPT {
+            self.births.pop_front();
+        }
+    }
+
+    /// What the ticket `id` became, once its birth is done.
+    fn born_as(&self, id: u64) -> Option<&Result<String, String>> {
+        self.births.iter().find(|(i, _)| *i == id).map(|(_, b)| b)
+    }
+
+    /// Asks for a start; a repeat of one already waiting (the same key) adds nothing but a call
+    /// (`Queue::ask`).
     fn push(&mut self, ask: Ask, start: Start, now: i64) {
         if let Asked::Waiting(id) = self.queue.ask(ask, now) {
             self.starts.insert(id, start);
@@ -128,9 +186,22 @@ fn chief_key(profile: &str, sector: &str) -> String {
 }
 
 impl Daemon {
-    /// The rows of a "Retomar todas", in the queue by their order, and what the gate lets
-    /// through now. He asked: every row is his.
+    /// The rows of a "Retomar todas" (and of a pause he resumed), in the queue by their order,
+    /// and what the gate lets through now. They wait for the 20 awake.
     pub(crate) fn queue_resumes(&self, keys: Vec<String>) {
+        self.queue_rows(keys, false);
+    }
+
+    /// Single rows something called: `argos_wake`, a message, a due reminder or a talk for a row
+    /// asleep. They go past the 20 awake, held only by the three starting and the memory (his
+    /// decision of 03/12: the posts and centrals, which never sleep, held the 20 for good).
+    pub(crate) fn queue_calls(&self, keys: Vec<String>) {
+        self.queue_rows(keys, true);
+    }
+
+    /// Rows in the queue by their order, and what the gate lets through now. He asked: every
+    /// row is his.
+    fn queue_rows(&self, keys: Vec<String>, called: bool) {
         // Read before the lock: it takes it.
         let posts = self.posts_text();
         {
@@ -140,6 +211,8 @@ impl Daemon {
                 .into_iter()
                 .filter_map(|key| {
                     let (kind, last) = rank(&inner, posts.as_deref(), &key)?;
+                    // A row the restart closed comes back past the 20 awake.
+                    let back = inner.registry.get(&key).is_some_and(|r| r.back);
                     let ask = Ask {
                         class: Class::Sessao,
                         key: Some(key.clone()),
@@ -150,6 +223,8 @@ impl Daemon {
                         },
                         kind,
                         last,
+                        back,
+                        called,
                     };
                     Some((ask, key))
                 })
@@ -175,11 +250,144 @@ impl Daemon {
                     urgency: Urgency::His,
                     kind: Kind::Chief,
                     last: None,
+                    back: false,
+                    called: false,
                 };
                 inner.waves.push(ask, Start::Chief { profile, sector }, t);
             }
         }
         self.serve_waves();
+    }
+
+    /// A new session asked by `client`: when it asks from inside a session that is not a central
+    /// (`queue::opens_in_queue`), it goes into the `sessao` class and the reply says its place
+    /// (`queue::QUEUED`), or the key when the gate let it through at once. None when it opens
+    /// now, as every other one: his window, his terminal, a program outside the Argos.
+    pub(crate) fn open_queued(
+        &self,
+        client: &Client,
+        name: &str,
+        cwd: &str,
+        folders: &[String],
+        prompt: Option<&str>,
+    ) -> Option<Result<Option<String>, String>> {
+        let origin = client.origin.as_ref()?;
+        let (sessions, centrals) = {
+            let inner = lock(&self.inner);
+            let mut sessions: Vec<(u32, String)> = Vec::new();
+            let mut centrals = Vec::new();
+            for r in inner
+                .registry
+                .records
+                .iter()
+                .filter(|r| r.closed_at.is_none())
+            {
+                if let Some(pid) = inner.sessions.get(&r.key).and_then(|s| s.pid()) {
+                    sessions.push((pid, r.key.clone()));
+                    if r.central {
+                        centrals.push(pid);
+                    }
+                }
+            }
+            (sessions, centrals)
+        };
+        if sessions.is_empty() {
+            return None;
+        }
+        let ancestors = crate::procs::ancestors_of(origin.pid());
+        let pids: Vec<u32> = sessions.iter().map(|(p, _)| *p).collect();
+        if !queue::opens_in_queue(&ancestors, &pids, &centrals) {
+            return None;
+        }
+        let asker = sessions
+            .iter()
+            .find(|(p, _)| ancestors.contains(p))
+            .map(|(_, k)| k.clone())?;
+        // What would refuse it at its turn refuses it now: the name (on a copy of the rail, and
+        // among the new sessions that wait), the prompt, the folder and the extra folders.
+        if prompt.is_some_and(|p| p.chars().count() > PROMPT_MAX) {
+            return Some(Err(PROMPT_TOO_LONG.into()));
+        }
+        let folder = Path::new(cwd);
+        if !(folder.is_absolute() && folder.is_dir()) {
+            return Some(Err(format!("A pasta não existe: {cwd}")));
+        }
+        if let Err(why) = self.checked_folders(cwd, folders) {
+            return Some(Err(why));
+        }
+        let t = now_ms();
+        let id = {
+            let mut inner = lock(&self.inner);
+            // The same name waiting for another asker is taken: joining its ticket would lose
+            // this one's prompt, folders and asker. The same asker asking again joins its own.
+            let theirs = inner
+                .waves
+                .starts
+                .values()
+                .any(|s| matches!(s, Start::Born(b) if b.name == name && b.asker != asker));
+            if theirs {
+                return Some(Err(RegistryError::Taken.message().to_string()));
+            }
+            let mut probe = inner.registry.clone();
+            if let Err(e) = probe.add("probe".into(), name, cwd, t / 1000) {
+                return Some(Err(e.message().to_string()));
+            }
+            // A single row one session calls, like a wake: past the 20 awake, never past the
+            // three starting and the memory (`Ask::called`).
+            let mut ask = Ask::job(Class::Sessao, Some(&queue::open_key(name)), Urgency::Normal);
+            ask.called = true;
+            match inner.waves.queue.ask(ask, t) {
+                Asked::Joined(id) => id,
+                Asked::Waiting(id) => {
+                    let birth = Birth {
+                        name: name.to_string(),
+                        cwd: cwd.to_string(),
+                        folders: folders.to_vec(),
+                        prompt: prompt.map(str::to_string),
+                        asker,
+                    };
+                    inner.waves.starts.insert(id, Start::Born(birth));
+                    self.changed(&mut inner);
+                    id
+                }
+            }
+        };
+        self.serve_waves();
+        let inner = lock(&self.inner);
+        if let Some(ahead) = inner.waves.queue.ahead(id) {
+            return Some(Ok(Some(format!("{}{ahead}", queue::QUEUED))));
+        }
+        // The row this ticket became, never one found by its name: another may have taken the
+        // name between the ask and the turn. Granted by another serve and still being born, it
+        // is the next.
+        Some(match inner.waves.born_as(id) {
+            Some(Ok(key)) => Ok(Some(key.clone())),
+            Some(Err(why)) => Err(why.clone()),
+            None => Ok(Some(format!("{}0", queue::QUEUED))),
+        })
+    }
+
+    /// A new session whose turn came: born as `create` makes one, then marked as asked by the row
+    /// that asked, as `argos_open` does with one that opens at once.
+    fn born_now(&self, birth: &Birth) -> Result<String, String> {
+        let key = self
+            .create(
+                &birth.name,
+                &birth.cwd,
+                None,
+                birth.prompt.as_deref(),
+                &birth.folders,
+                false,
+            )
+            .inspect_err(|e| {
+                eprintln!("argosd: a sessão {} da fila não abriu ({e})", birth.name)
+            })?;
+        if let Some(prompt) = &birth.prompt {
+            self.asks_opened(&key, prompt);
+        }
+        self.asks_opened_by(&key, &birth.asker);
+        let _ = self.company_hang(&key, &birth.asker);
+        Ok(key)
     }
 
     /// Starts the queued tickets the gate lets through.
@@ -215,6 +423,7 @@ impl Daemon {
                 let start = starts.values().find(|s| match s {
                     Start::Resume(k) => k == key,
                     Start::Chief { profile, sector } => chief_key(profile, sector) == key,
+                    Start::Born(b) => queue::open_key(&b.name) == key,
                 });
                 match start {
                     Some(Start::Resume(k)) => registry
@@ -223,6 +432,8 @@ impl Daemon {
                     Some(Start::Chief { profile, sector }) => power
                         .as_ref()
                         .is_none_or(|p| p.get(profile).is_some_and(|on| on.contains(sector))),
+                    // Its name taken in the meantime is refused at its turn, in the log.
+                    Some(Start::Born(_)) => true,
                     None => false,
                 }
             });
@@ -242,19 +453,28 @@ impl Daemon {
                 waves
                     .queue
                     .grant_starts(t, memory, starting, awake, self.paths.waves_awake_max);
-            let granted: Vec<Start> = ids
+            let granted: Vec<(u64, Start)> = ids
                 .into_iter()
-                .filter_map(|id| waves.starts.remove(&id))
+                .filter_map(|id| waves.starts.remove(&id).map(|s| (id, s)))
                 .collect();
             (granted, memory)
         };
         let mut started = 0;
-        for start in granted {
+        for (id, start) in granted {
             let opened = match &start {
                 Start::Resume(key) => self.resume(key).map_err(|_| key.clone()),
                 Start::Chief { profile, sector } => self
                     .open_chief_of(profile, sector)
                     .map_err(|_| chief_key(profile, sector)),
+                Start::Born(birth) => {
+                    let born = self.born_now(birth);
+                    let opened = born
+                        .as_ref()
+                        .map(|_| ())
+                        .map_err(|_| queue::open_key(&birth.name));
+                    lock(&self.inner).waves.was_born(id, born);
+                    opened
+                }
             };
             match opened {
                 Ok(()) => started += 1,
@@ -425,6 +645,8 @@ mod tests {
             urgency: Urgency::His,
             kind: Kind::Rest,
             last: None,
+            back: false,
+            called: false,
         };
         w.push(ask.clone(), Start::Resume("a".into()), 0);
         w.push(ask, Start::Resume("a".into()), 1);
@@ -450,6 +672,8 @@ mod tests {
             urgency: Urgency::His,
             kind: Kind::Rest,
             last: None,
+            back: false,
+            called: false,
         };
         for key in ["a", "b", "c", "d"] {
             w.push(ask(key), Start::Resume(key.into()), 0);
@@ -465,6 +689,30 @@ mod tests {
         assert!(w.begin(), "born: the next serve counts them as starting");
         w.finish(false);
         assert_eq!(w.wave, 1, "a serve that started nothing is no wave");
+    }
+
+    #[test]
+    fn a_call_marks_only_a_row_already_waiting() {
+        // A message or a due reminder for a row a "Retomar todas" queued takes its ticket past
+        // the 20 awake; a row not waiting gets no ticket from it, with nothing to start.
+        let mut w = Waves::default();
+        let plain = Ask {
+            class: Class::Sessao,
+            key: Some("a".into()),
+            urgency: Urgency::His,
+            kind: Kind::Rest,
+            last: None,
+            back: false,
+            called: false,
+        };
+        w.push(plain, Start::Resume("a".into()), 0);
+        let full = queue::AWAKE_MAX;
+        assert!(w.queue.grant_starts(0, None, 0, full, full).is_empty());
+        assert!(!w.call("b"));
+        assert!(!w.queued("b"));
+        assert!(w.call("a"));
+        assert_eq!(w.queue.grant_starts(1, None, 0, full, full).len(), 1);
+        assert!(!w.call("a"), "gone from the queue");
     }
 
     #[test]

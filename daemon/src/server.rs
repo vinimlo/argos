@@ -144,6 +144,9 @@ impl Client {
                 error,
                 key,
                 mail_left: None,
+                mail_lost: None,
+                older_left: None,
+                older_offer: None,
                 nonce: None,
             })
             .into(),
@@ -214,6 +217,9 @@ pub(crate) struct Inner {
     /// Who owns each front (`fronts.json`), and whether the file may be written.
     pub(crate) fronts: argos_core::front::Fronts,
     pub(crate) fronts_writable: bool,
+    /// The groups of the rail (`groups.json`), and whether the file may be written.
+    pub(crate) groups: argos_core::groups::Groups,
+    pub(crate) groups_writable: bool,
     /// The board of the fronts (`board.json`), and whether the file may be written.
     pub(crate) board: argos_core::board::Board,
     pub(crate) board_writable: bool,
@@ -273,6 +279,7 @@ pub async fn serve(
     let mut listener = transport::listen(listener)?;
     let (pending, pending_writable) = pending_store::load(&paths.home, now());
     let (fronts, fronts_writable) = crate::front_store::load(&paths.home, now());
+    let (groups, groups_writable) = crate::groups_store::load(&paths.home, now());
     let (board, board_writable) = crate::board_store::load(&paths.home, now());
     let sleep = crate::sleep::Sleep::load(&paths.home, now());
     let remote = crate::remote_store::Remote::load(&paths.home, now());
@@ -311,6 +318,8 @@ pub async fn serve(
             answers: HashMap::new(),
             fronts,
             fronts_writable,
+            groups,
+            groups_writable,
             board,
             board_writable,
             company_good: None,
@@ -335,6 +344,7 @@ pub async fn serve(
     daemon.posts_text();
     // A pause on disk first: what it stopped is continued, and what it closed stays closed.
     daemon.pause_at_start();
+    daemon.take_bare();
     let first = {
         let d = Arc::clone(&daemon);
         tokio::task::spawn_blocking(move || {
@@ -481,6 +491,34 @@ fn id_of(text: &str) -> Option<u64> {
 }
 
 impl Daemon {
+    /// The reply to a "Retomar todas": with the count of the older rows it left out, when there
+    /// is one.
+    fn reply_resume_all(
+        &self,
+        client: &Client,
+        id: u64,
+        profile: Option<&str>,
+        older: Option<&str>,
+    ) {
+        let (left, offer) = match self.resume_all(profile, older) {
+            Ok(said) => said,
+            Err(e) => return client.reply(id, Err(e)),
+        };
+        client.push(
+            proto::encode(&Message::Reply {
+                id,
+                error: None,
+                key: None,
+                mail_left: None,
+                mail_lost: None,
+                older_left: (left > 0).then_some(left),
+                older_offer: offer,
+                nonce: None,
+            })
+            .into(),
+        );
+    }
+
     /// One request line of `client`, which came on the connection `fd` names.
     fn handle(&self, client: &Arc<Client>, fd: Conn<'_>, line: &[u8]) {
         let Ok(text) = std::str::from_utf8(line) else {
@@ -511,14 +549,35 @@ impl Daemon {
                 prompt,
                 folders,
                 nonce,
+                auto_title,
             } => {
                 let asked = Credentials { fd, nonce: &nonce };
+                // A new session one session asks for waits its turn in the `sessao` class; its
+                // birth marks it in the book (`waves::born_now`).
+                let mut queued = false;
                 let result = self.may_take_name(client, asked, &name).and_then(|()| {
-                    self.create(&name, &cwd, resume.as_deref(), prompt.as_deref(), &folders)
-                        .map(Some)
+                    // Only the window asks for a title from the first message, and it never waits.
+                    if resume.is_none()
+                        && !auto_title
+                        && let Some(reply) =
+                            self.open_queued(client, &name, &cwd, &folders, prompt.as_deref())
+                    {
+                        queued = true;
+                        return reply;
+                    }
+                    self.create(
+                        &name,
+                        &cwd,
+                        resume.as_deref(),
+                        prompt.as_deref(),
+                        &folders,
+                        auto_title,
+                    )
+                    .map(Some)
                 });
                 // A row a program opened with a prompt: that prompt is not his (livro).
                 if let (Ok(Some(key)), Some(prompt)) = (&result, &prompt)
+                    && !queued
                     && terminal::the_window(client, asked).is_err()
                 {
                     self.asks_opened(key, prompt);
@@ -539,19 +598,30 @@ impl Daemon {
                 let result = self.resume(&key);
                 client.reply(id, result.map(|()| Some(key)));
             }
-            Request::ResumeAll => client.reply(id, self.resume_all(None).map(|()| None)),
+            Request::ResumeAll { older } => {
+                self.reply_resume_all(client, id, None, older.as_deref())
+            }
             Request::Wake { key, by } => {
                 client.reply(id, self.wake(client, fd, &key, &by).map(|()| None));
             }
-            Request::Send { to, by, text, due } => {
+            Request::Unqueue { key, by } => {
+                client.reply(id, self.unqueue(client, fd, &key, &by).map(|()| None));
+            }
+            Request::Send {
+                to,
+                by,
+                text,
+                due,
+                his,
+            } => {
                 let result = match due {
                     None => self.send(client, fd, &to, &by, &text),
-                    Some(due) => self.remind(client, fd, &to, &by, &text, due),
+                    Some(due) => self.remind(client, fd, &to, &by, &text, due, his),
                 };
                 client.reply(id, result.map(|()| None));
             }
-            Request::ResumeProfile { profile } => {
-                client.reply(id, self.resume_all(Some(&profile)).map(|()| None));
+            Request::ResumeProfile { profile, older } => {
+                self.reply_resume_all(client, id, Some(&profile), older.as_deref());
             }
             Request::Rename { key, name } => {
                 let result = self.rename(&key, &name);
@@ -562,13 +632,16 @@ impl Daemon {
                 client.reply(id, result.map(|()| Some(key)));
             }
             Request::Dismiss { key, force } => match self.dismiss(&key, force) {
-                Ok(n) => {
+                Ok((n, lost)) => {
                     client.push(
                         proto::encode(&Message::Reply {
                             id,
                             key: Some(key),
                             error: None,
                             mail_left: Some(n),
+                            mail_lost: (!lost.is_empty()).then_some(lost),
+                            older_left: None,
+                            older_offer: None,
                             nonce: None,
                         })
                         .into(),
@@ -703,6 +776,20 @@ impl Daemon {
                 let result = self.asks_volta(client, asked, profile.as_deref());
                 client.reply(id, result.map(|()| None));
             }
+            Request::Today { profile, nonce } => {
+                let asked = Credentials { fd, nonce: &nonce };
+                let result = self.today(client, asked, profile.as_deref());
+                client.reply(id, result.map(|()| None));
+            }
+            Request::TodaySeen { profile, nonce, at } => {
+                let asked = Credentials { fd, nonce: &nonce };
+                let result = self.today_seen(client, asked, profile.as_deref(), at);
+                client.reply(id, result.map(|()| None));
+            }
+            Request::TodayKeep { item, nonce } => {
+                let asked = Credentials { fd, nonce: &nonce };
+                client.reply(id, self.today_keep(client, asked, &item).map(|()| None));
+            }
             Request::Turns { key } => {
                 self.answers(client, &key);
                 client.reply(id, Ok(None));
@@ -720,7 +807,12 @@ impl Daemon {
                 self.fronts_list(client);
                 client.reply(id, Ok(None));
             }
-            Request::Vaga { class, key, his } => self.vaga(client, id, &class, key, his),
+            Request::Vaga {
+                class,
+                key,
+                his,
+                label,
+            } => self.vaga(client, id, &class, key, his, label),
             Request::VagaStarted { ticket, pid } => {
                 let result = self.vaga_started(client, ticket, pid);
                 client.reply(id, result.map(|()| None));
@@ -766,6 +858,31 @@ impl Daemon {
                 let result =
                     self.profile_create(client, asked, &profile, rotulo, &pastas, conta.as_deref());
                 client.reply(id, result.map(|()| None));
+            }
+            Request::GroupCreate {
+                profile,
+                label,
+                folder,
+                folders,
+                nonce,
+            } => {
+                let asked = Credentials { fd, nonce: &nonce };
+                let result = self.group_create(client, asked, &profile, &label, &folder, &folders);
+                client.reply(id, result.map(|()| None));
+            }
+            Request::GroupEdit {
+                group,
+                label,
+                folders,
+                nonce,
+            } => {
+                let asked = Credentials { fd, nonce: &nonce };
+                let result = self.group_edit(client, asked, &group, &label, &folders);
+                client.reply(id, result.map(|()| None));
+            }
+            Request::GroupRemove { group, nonce } => {
+                let asked = Credentials { fd, nonce: &nonce };
+                client.reply(id, self.group_remove(client, asked, &group).map(|()| None));
             }
             Request::CompanyPower {
                 profile,
@@ -873,6 +990,9 @@ impl Daemon {
                 error: None,
                 key: None,
                 mail_left: None,
+                mail_lost: None,
+                older_left: None,
+                older_offer: None,
                 nonce,
             })
             .into(),
@@ -899,6 +1019,23 @@ impl Daemon {
         lock(&self.inner).sessions.get(key).cloned()
     }
 
+    /// The folders a new session in `cwd` works in beyond its own, as its record keeps them, or the
+    /// refusal. By their real path, the table's roots too: a dotted path or a link into another
+    /// profile's root is read as that profile, and the record keeps where each one really is.
+    pub(crate) fn checked_folders(
+        &self,
+        cwd: &str,
+        folders: &[String],
+    ) -> Result<Vec<String>, String> {
+        let folders = real_folders(cwd, &extra_folders(cwd, folders)?, real_dir)?;
+        let table = self.profile_table().map(|t| t.resolved(real_dir));
+        let own = real_dir(cwd).unwrap_or_else(|| cwd.to_string());
+        if let Some(refusal) = foreign_folder(table.as_ref(), &own, &folders) {
+            return Err(refusal);
+        }
+        Ok(folders)
+    }
+
     /// A new session: the name by the registry's rules, then the process, in `cwd`. Born with a
     /// first prompt (the clock's reminder), or resuming a conversation: linked at birth, and,
     /// while that conversation is open outside argos, kept closed and arriving instead of opened.
@@ -909,6 +1046,7 @@ impl Daemon {
         resume: Option<&str>,
         prompt: Option<&str>,
         folders: &[String],
+        auto_title: bool,
     ) -> Result<String, String> {
         if resume.is_some() && prompt.is_some() {
             return Err(RESUME_WITH_PROMPT.into());
@@ -916,14 +1054,7 @@ impl Daemon {
         if prompt.is_some_and(|p| p.chars().count() > PROMPT_MAX) {
             return Err(PROMPT_TOO_LONG.into());
         }
-        // By their real path, the table's roots too: a dotted path or a link into another
-        // profile's root is read as that profile, and the record keeps where each one really is.
-        let folders = real_folders(cwd, &extra_folders(cwd, folders)?, real_dir)?;
-        let table = self.profile_table().map(|t| t.resolved(real_dir));
-        let own = real_dir(cwd).unwrap_or_else(|| cwd.to_string());
-        if let Some(refusal) = foreign_folder(table.as_ref(), &own, &folders) {
-            return Err(refusal);
-        }
+        let folders = self.checked_folders(cwd, folders)?;
         let key = uuid::Uuid::new_v4().to_string();
         let mut inner = lock(&self.inner);
         inner
@@ -932,6 +1063,11 @@ impl Daemon {
             .map_err(|e| e.message().to_string())?;
         if let Some(r) = inner.registry.records.iter_mut().find(|r| r.key == key) {
             r.folders = folders;
+        }
+        // A resumed conversation already has its title: only one born here waits for one.
+        let auto_title = auto_title && resume.is_none();
+        if auto_title {
+            inner.registry.wait_for_title(&key);
         }
         let folder = Path::new(cwd);
         let started = if !(folder.is_absolute() && folder.is_dir()) {
@@ -949,6 +1085,7 @@ impl Daemon {
                     &Launch::Resume {
                         claude_session_id: id,
                         name,
+                        auto_title: false,
                     },
                     cwd,
                     false,
@@ -967,6 +1104,7 @@ impl Daemon {
                         claude_session_id: &id,
                         name,
                         prompt,
+                        auto_title,
                     },
                     cwd,
                     false,
@@ -1419,6 +1557,7 @@ impl Daemon {
                     views
                 })
                 .unwrap_or_default(),
+            groups: inner.groups.groups.clone(),
         })
         .into()
     }
@@ -1625,7 +1764,13 @@ impl Daemon {
                     pending: inner.pending.count_in(&r.key, rail.rail()) as u32,
                     queued: !open && inner.waves.queued(&r.key),
                     asleep: !open && r.asleep,
-                    mail: inner.mail.mailbox.count_for(&r.key, now()) as u32,
+                    // Only the letters the row can get: one left over from a background
+                    // conversation it left waits for the central, not for it.
+                    mail: inner.mail.mailbox.count_ready(
+                        &r.key,
+                        now(),
+                        r.claude_session_id.as_deref(),
+                    ) as u32,
                     empty: argos_core::conversation::empty(
                         open,
                         r.claude_session_id.is_some(),
@@ -1634,6 +1779,11 @@ impl Daemon {
                             .and_then(|id| inner.conversations.get(id).copied()),
                     ),
                     paused: inner.paused_as(&r.key, open),
+                    group: inner
+                        .groups
+                        .of(&r.cwd, table.of(&r.cwd))
+                        .map(|g| g.id.clone()),
+                    title: r.title.clone(),
                 }
             })
             .collect()
@@ -1717,6 +1867,8 @@ pub(crate) mod tests {
                 answers: HashMap::new(),
                 fronts: argos_core::front::Fronts::default(),
                 fronts_writable: false,
+                groups: Default::default(),
+                groups_writable: false,
                 board: argos_core::board::Board::default(),
                 board_writable: false,
                 company_good: None,
@@ -1978,7 +2130,7 @@ pub(crate) mod tests {
         // The pause's file as argosd loads it at start: none yet, and writable.
         lock(&d.inner).pause = crate::pause::load(&d.paths.home, now());
         let key = d
-            .create("ativa", &work.display().to_string(), None, None, &[])
+            .create("ativa", &work.display().to_string(), None, None, &[], false)
             .unwrap();
         let session = lock(&d.inner).sessions.get(&key).cloned().unwrap();
         assert!(comes_true(Duration::from_secs(5), || session

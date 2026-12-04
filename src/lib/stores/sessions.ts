@@ -22,8 +22,11 @@ import {
 	type View
 } from '../tabs';
 import { decodeBase64, type Reply, type Transport } from '../transport';
-import type { DaemonEvent, OutsideView, ProfileView, SessionView } from '../types';
+import type { DaemonEvent, Group, OutsideView, ProfileView, SessionView } from '../types';
+import { provisionalName } from '../groupRail';
 import { readVolta, type Volta } from '../volta';
+import { readToday, type Today } from '../today';
+import { readQueue, type QueueView } from '../queue';
 import { readBoard, type BoardView } from '../board';
 import { readPage, type Page } from '../oldPages';
 
@@ -48,6 +51,8 @@ export interface SessionsState {
 	/** The profile the rail shows; the chosen session is always in it. */
 	profile: string;
 	profiles: ProfileView[];
+	/** The groups of every profile (`groups`); none from an argosd before them. */
+	groups: Group[];
 	/** The background process has no perfis table: no profile, no central (spec perfis §11). */
 	noTable: boolean;
 	/** The session each profile had chosen when he left it. */
@@ -85,6 +90,14 @@ export interface SessionsState {
 	volta: { profile: string; volta: Volta } | null;
 	/** The background process does not keep the book of his asks yet. */
 	voltaOld: boolean;
+	/** The Hoje argosd last sent, with its profile; null before the first. */
+	today: { profile: string; today: Today } | null;
+	/** The background process does not build the Hoje yet. */
+	todayOld: boolean;
+	/** The work queue argosd last sent; null before the first. */
+	queue: QueueView | null;
+	/** The background process does not keep the queue yet. */
+	queueOld: boolean;
 	/** The board of the fronts argosd last sent, with its profile; null before the first. */
 	board: { profile: string; view: BoardView } | null;
 	/** The last old page argosd sent (`pages`), for the band over the terminal; null before the first. */
@@ -134,8 +147,12 @@ export interface SessionsStore extends Readable<SessionsState> {
 	/** An outside session's conversation comes here: now, or once the outside one is closed. */
 	bring(o: OutsideView, name: string): Promise<string | null>;
 	resume(key: string): Promise<string | null>;
-	/** Every closed session of the open profile that can open: the background process skips the rest. */
-	resumeProfile(): Promise<string | null>;
+	/**
+	 * The closed sessions of the open profile the last restart closed that can open (the background
+	 * process skips the rest); with `older`, the offer of the note it answers, the others that
+	 * note counted too. The reply's `older_left` and `older_offer` say the ones it left out.
+	 */
+	resumeProfile(older?: string): Promise<Reply>;
 	rename(key: string, name: string): Promise<string | null>;
 	end(key: string): Promise<string | null>;
 	/**
@@ -188,6 +205,13 @@ export interface SessionsStore extends Readable<SessionsState> {
 	pendingSeparate(id: string): Promise<string | null>;
 	/** Asks argosd for the Volta of `profile` (the window's alone); it comes as an `asks` event. */
 	listVolta(profile: string | null): Promise<void>;
+	listToday(profile: string | null): Promise<void>;
+	/** Asks argosd for the work queue of the Mac; it comes back as a `queue` message. */
+	listQueue(): Promise<void>;
+	/** He looked at the Hoje of `profile`, as argosd read it at `at`: the cut of what left moves there. */
+	seeToday(profile: string | null, at: number | null): Promise<string | null>;
+	/** His undo of an exit on the Hoje: the refusal's phrase, or null. */
+	keepToday(id: string): Promise<string | null>;
 	/**
 	 * Asks argosd for the board of `profile`, with the open requests the window read (null when it
 	 * read none); it comes as a `board` event.
@@ -200,6 +224,14 @@ export interface SessionsStore extends Readable<SessionsState> {
 	listPages(key: string, before: number | null): Promise<string | null>;
 	/** "Novo perfil" (slice 3 part D): the `profile_create` line; argosd's refusal, or null. */
 	profileCreate(body: object): Promise<string | null>;
+	/** "Novo grupo": a folder with a label in `profile` (the window's alone); argosd's refusal, or null. */
+	groupCreate(profile: string, label: string, folder: string, folders?: string[]): Promise<string | null>;
+	/** "Editar grupo": its label and the folders beyond its own. */
+	groupEdit(group: string, label: string, folders: string[]): Promise<string | null>;
+	/** Takes the group away; its sessions stay. */
+	groupRemove(group: string): Promise<string | null>;
+	/** A group's "+": a new session born at once in its folder, working in its other folders too, with the first free name it suggests. It waits for the title Claude Code gives it from the first prompt (`auto_title`). */
+	createIn(group: Group, home: string): Promise<string | null>;
 	/** He put it back: the refusal's phrase, or null. */
 	pendingRestore(id: string): Promise<string | null>;
 	/** His "Limpar" on the fold (the window's alone): the refusal's phrase, or null. */
@@ -281,6 +313,7 @@ export function createSessionsStore(t: Transport): SessionsStore {
 		selectedKey: null,
 		profile: DEFAULT_PROFILE,
 		profiles: DEFAULT_PROFILES,
+		groups: [],
 		noTable: false,
 		chosen: {},
 		view: 'reading',
@@ -300,6 +333,10 @@ export function createSessionsStore(t: Transport): SessionsStore {
 		pendingOld: false,
 		volta: null,
 		voltaOld: false,
+		today: null,
+		todayOld: false,
+		queue: null,
+		queueOld: false,
 		board: null,
 		oldPage: null,
 		ask: null,
@@ -368,6 +405,7 @@ export function createSessionsStore(t: Transport): SessionsStore {
 						sessions: e.sessions,
 						outside: e.outside ?? [],
 						profiles: e.profiles?.length ? e.profiles : DEFAULT_PROFILES,
+						groups: e.groups ?? [],
 						// None from an older process; none listed from one with no table.
 						noTable: Array.isArray(e.profiles) && e.profiles.length === 0
 					};
@@ -408,6 +446,16 @@ export function createSessionsStore(t: Transport): SessionsStore {
 			case 'board': {
 				const board = readBoard(e);
 				if (board) state.update((s) => ({ ...s, board }));
+				break;
+			}
+			case 'today': {
+				const today = readToday(e.mine, e.since, e.left, e.at, e.news, e.fronts);
+				if (today && typeof e.profile === 'string') state.update((s) => ({ ...s, today: { profile: e.profile, today } }));
+				break;
+			}
+			case 'queue': {
+				const queue = readQueue(e.classes, e.bare);
+				if (queue) state.update((s) => ({ ...s, queue }));
 				break;
 			}
 			case 'asks': {
@@ -490,14 +538,21 @@ export function createSessionsStore(t: Transport): SessionsStore {
 		state.update((s) => ({ ...s, keysLost: key }));
 	}
 
-	async function create(name: string, cwd: string, resume?: string, folders: string[] = []): Promise<string | null> {
+	async function create(
+		name: string,
+		cwd: string,
+		resume?: string,
+		folders: string[] = [],
+		autoTitle = false
+	): Promise<string | null> {
 		// Each field goes only when it says something: the line without them is the one of before.
 		const reply = await t.request({
 			op: 'create',
 			name,
 			cwd,
 			...(resume ? { resume } : {}),
-			...(folders.length ? { folders } : {})
+			...(folders.length ? { folders } : {}),
+			...(autoTitle ? { auto_title: true } : {})
 		});
 		if (!reply.error && reply.key) select(reply.key);
 		return reply.error;
@@ -576,7 +631,7 @@ export function createSessionsStore(t: Transport): SessionsStore {
 			if (s?.central && !s.claude_session_id) return ask({ op: 'open_central', profile: profileOf(s) });
 			return ask({ op: 'resume', key });
 		},
-		resumeProfile: () => ask({ op: 'resume_profile', profile: get(state).profile }),
+		resumeProfile: (older) => t.request({ op: 'resume_profile', profile: get(state).profile, ...(older ? { older } : {}) }),
 		rename: (key, name) => ask({ op: 'rename', key, name }),
 		// `/exit` stops at Claude Code's question while a command runs behind: it has to be on screen.
 		end(key) {
@@ -622,6 +677,16 @@ export function createSessionsStore(t: Transport): SessionsStore {
 		},
 		pendingRemove: (id) => ask({ op: 'pending_remove', item: id }),
 		pendingSeparate: (id) => ask({ op: 'pending_separate', item: id }),
+		async listToday(profile) {
+			const error = await ask(profile ? { op: 'today', profile } : { op: 'today' });
+			state.update((s) => ({ ...s, todayOld: error === BAD_REQUEST }));
+		},
+		seeToday: (profile, at) => ask({ op: 'today_seen', ...(profile ? { profile } : {}), ...(at === null ? {} : { at }) }),
+		keepToday: (id) => ask({ op: 'today_keep', item: id }),
+		async listQueue() {
+			const error = await ask({ op: 'queue' });
+			state.update((s) => ({ ...s, queueOld: error === BAD_REQUEST }));
+		},
 		async listVolta(profile) {
 			const error = await ask(profile ? { op: 'asks', profile } : { op: 'asks' });
 			state.update((s) => ({ ...s, voltaOld: error === BAD_REQUEST }));
@@ -629,6 +694,13 @@ export function createSessionsStore(t: Transport): SessionsStore {
 		listBoard: (profile, open) => ask(open === null ? { op: 'board', profile } : { op: 'board', profile, open }),
 		listPages: (key, before) => ask(before === null ? { op: 'pages', key } : { op: 'pages', key, before }),
 		profileCreate: (body) => ask(body),
+		groupCreate: (profile, label, folder, folders = []) =>
+			ask({ op: 'group_create', profile, label, folder, ...(folders.length ? { folders } : {}) }),
+		groupEdit: (group, label, folders) => ask({ op: 'group_edit', group, label, folders }),
+		groupRemove: (group) => ask({ op: 'group_remove', group }),
+		// Born with no name: Claude Code titles it from the first prompt, and the row takes that title.
+		createIn: (group, home) =>
+			create(provisionalName(group, get(state).sessions, home), group.folder, undefined, group.folders ?? [], true),
 		pendingRestore: (id) => ask({ op: 'pending_restore', item: id }),
 		pendingClear: (ids) => ask({ op: 'pending_clear', items: ids }),
 		// The window's socket client puts in its connection's nonce, as for the column terminal.

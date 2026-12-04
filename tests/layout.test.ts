@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 import {
 	DEFAULT_LAYOUT,
+	GLASSES,
 	LAYOUT_KEY,
 	READING_MIN,
 	SPINE_WIDTH,
@@ -63,13 +64,13 @@ describe('the divider', () => {
 describe('the arrangement the window remembers', () => {
 	test('nothing kept is the default', () => {
 		expect(loadLayout(memory())).toEqual(DEFAULT_LAYOUT);
-		expect(DEFAULT_LAYOUT).toEqual({ railHidden: false, terminalShare: null });
+		expect(DEFAULT_LAYOUT).toEqual({ railHidden: false, terminalShare: null, glass: 'blur' });
 	});
 
 	test('what was kept comes back', () => {
 		const store = memory();
-		saveLayout({ railHidden: true, terminalShare: 0.55 }, store);
-		expect(loadLayout(store)).toEqual({ railHidden: true, terminalShare: 0.55 });
+		saveLayout({ railHidden: true, terminalShare: 0.55, glass: 'clear' }, store);
+		expect(loadLayout(store)).toEqual({ railHidden: true, terminalShare: 0.55, glass: 'clear' });
 	});
 
 	test('anything else kept under the key is the default', () => {
@@ -81,6 +82,38 @@ describe('the arrangement the window remembers', () => {
 	test('a storage that refuses costs only the memory', () => {
 		expect(loadLayout(blocked)).toEqual(DEFAULT_LAYOUT);
 		expect(() => saveLayout(DEFAULT_LAYOUT, blocked)).not.toThrow();
+	});
+});
+
+describe("the rail's glass", () => {
+	test('three choices, and the default is the glass of today', () => {
+		expect(GLASSES).toEqual(['blur', 'clear', 'none']);
+		expect(loadLayout(memory()).glass).toBe('blur');
+	});
+
+	test('a layout kept before the glass keeps the divider, with the glass of today', () => {
+		const stored = JSON.stringify({ railHidden: true, terminalShare: 0.4 });
+		expect(loadLayout(memory({ [LAYOUT_KEY]: stored }))).toEqual({ railHidden: true, terminalShare: 0.4, glass: 'blur' });
+	});
+
+	test('a glass word it does not know reads as the glass of today, and the rest stays', () => {
+		for (const glass of ['frosted', '', 3, null, true]) {
+			const stored = JSON.stringify({ railHidden: false, terminalShare: 0.6, glass });
+			expect(loadLayout(memory({ [LAYOUT_KEY]: stored })), String(glass)).toEqual({ railHidden: false, terminalShare: 0.6, glass: 'blur' });
+		}
+	});
+
+	test('a broken arrangement does not cost the glass', () => {
+		const stored = JSON.stringify({ railHidden: 'yes', terminalShare: 0.6, glass: 'none' });
+		expect(loadLayout(memory({ [LAYOUT_KEY]: stored }))).toEqual({ ...DEFAULT_LAYOUT, glass: 'none' });
+	});
+
+	test('each choice is kept and comes back', () => {
+		for (const glass of GLASSES) {
+			const store = memory();
+			saveLayout({ ...DEFAULT_LAYOUT, glass }, store);
+			expect(loadLayout(store).glass).toBe(glass);
+		}
 	});
 });
 

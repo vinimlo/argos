@@ -4,7 +4,7 @@
 	// (ColumnTabs). The window is dragged by it.
 	import { keyName, standalone, systemFrame } from '$lib/platform';
 	import { LENSES } from '$lib/column';
-	import { paneState, rowActions, stateOf, waitingLine, whereLine, type RowAction } from '$lib/rail';
+	import { paneState, rowActions, shownName, stateOf, waitingLine, whereLine, type RowAction } from '$lib/rail';
 	import type { Lens, View } from '$lib/tabs';
 	import type { SessionView } from '$lib/types';
 
@@ -39,6 +39,39 @@
 	// A standalone build has no Panorama: it reads the duck-os and the sessions' fronts.
 	const lenses = $derived($standalone ? LENSES.filter((v) => v.view !== 'panorama') : LENSES);
 	const at = $derived(lenses.findIndex((v) => v.view === view));
+
+	// Each lens is as wide as its word, so the thumb takes the pressed lens's place and width as drawn,
+	// again whenever a lens changes size (the font arriving, a word of another width). It slides only
+	// once it has been placed: the first measure puts it there without sliding in from the left.
+	// The slots' edges fall between pixels: the measure is the drawn box, from the switch's padding
+	// edge where the thumb's `left: 0` is, not `offsetLeft` and `offsetWidth`, which round them. The
+	// drawn box carries any scale on the sheet (the Ver todas flies it in and out, and a card clicked
+	// mid-flight picks a lens), and no lens changes size when the scale goes: the switch's drawn width
+	// over its layout width (border box, as every box here) takes the scale out.
+	let buttons: HTMLButtonElement[] = $state([]);
+	let thumb = $state({ x: 0, w: 0 });
+	let placed = $state(false);
+	$effect(() => {
+		const on = at >= 0 ? buttons[at] : undefined;
+		const box = on?.parentElement;
+		if (!on || !box) return;
+		const measure = () => {
+			const lens = on.getBoundingClientRect();
+			const drawn = box.getBoundingClientRect();
+			const layout = parseFloat(getComputedStyle(box).width);
+			const scale = layout > 0 && drawn.width > 0 ? drawn.width / layout : 1;
+			thumb = { x: (lens.left - drawn.left) / scale - box.clientLeft, w: lens.width / scale };
+		};
+		measure();
+		const frame = requestAnimationFrame(() => (placed = true));
+		if (typeof ResizeObserver === 'undefined') return () => cancelAnimationFrame(frame);
+		const watch = new ResizeObserver(measure);
+		for (const b of buttons) if (b) watch.observe(b);
+		return () => {
+			cancelAnimationFrame(frame);
+			watch.disconnect();
+		};
+	});
 </script>
 
 <header class="sheet-head" class:bare={!rail && !systemFrame} data-tauri-drag-region>
@@ -58,7 +91,7 @@
 		<span class="waits">{waitingLine(waiting)}</span>
 	{/if}
 	{#if session}
-		<h1 class="name">{session.name}</h1>
+		<h1 class="name" title={session.title ? session.name : undefined}>{shownName(session)}</h1>
 		<span class="where" title={[session.cwd, ...(session.folders ?? [])].join('\n')}
 			>{whereLine(session.cwd, session.folders, home)}</span
 		>
@@ -73,10 +106,21 @@
 	{/if}
 	{#if column}
 		<nav class="views" aria-label="O que a coluna mostra">
-			<div class="switch" style:--at={at} style:--lenses={lenses.length}>
-				{#if at >= 0}<i class="thumb" aria-hidden="true"></i>{/if}
-				{#each lenses as v (v.view)}
-					<button class:on={v.view === view} aria-pressed={v.view === view} onclick={() => onView(v.view)}>
+			<div class="switch" style:--lenses={lenses.length}>
+				{#if at >= 0}<i
+						class="thumb"
+						class:placed
+						style:--x="{thumb.x}px"
+						style:--w="{thumb.w}px"
+						aria-hidden="true"
+					></i>{/if}
+				{#each lenses as v, i (v.view)}
+					<button
+						bind:this={buttons[i]}
+						class:on={v.view === view}
+						aria-pressed={v.view === view}
+						onclick={() => onView(v.view)}
+					>
 						{v.label}
 					</button>
 				{/each}
@@ -197,15 +241,14 @@
 		margin-left: auto;
 	}
 
-	// One slot per lens, `--lenses` of them: the thumb slides over the same width. The mockup's
-	// 84 px, which Pendências needs (70 px of its word in 76 crowded the thumb's edges).
+	// One slot per lens, `--lenses` of them, each as wide as its word and 12 px on each side, so the
+	// thumb never crowds a word (70 px of Pendências in 76 did). The mockup's equal 84 px slots took
+	// 510 px for six lenses and ran past the header at the window's minimum width (1194 px).
 	.switch {
-		--slot: 84px;
-
 		position: relative;
 		flex: none;
 		display: grid;
-		grid-template-columns: repeat(var(--lenses), var(--slot));
+		grid-template-columns: repeat(var(--lenses), auto);
 		padding: 3px;
 		border-radius: 10px;
 		background: rgb(0 0 0 / 0.18);
@@ -213,7 +256,7 @@
 		button {
 			position: relative;
 			z-index: 1;
-			padding: 4px 0;
+			padding: 4px 12px;
 			background: none;
 			border: 0;
 			text-align: center;
@@ -236,12 +279,17 @@
 		position: absolute;
 		top: 3px;
 		bottom: 3px;
-		left: 3px;
-		width: var(--slot);
+		left: 0;
+		width: var(--w);
 		border-radius: 7px;
 		background: rgb(255 255 255 / 0.09);
 		box-shadow: inset 0 1px rgb(255 255 255 / 0.06);
-		transform: translateX(calc(var(--at) * var(--slot)));
-		transition: transform 0.34s var(--spring);
+		transform: translateX(var(--x));
+
+		&.placed {
+			transition:
+				transform 0.34s var(--spring),
+				width 0.34s var(--spring);
+		}
 	}
 </style>

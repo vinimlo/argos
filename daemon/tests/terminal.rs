@@ -501,6 +501,9 @@ fn a_connection_that_was_not_the_window_when_accepted_gets_no_nonce_and_no_termi
             error: None,
             key: None,
             mail_left: None,
+            mail_lost: None,
+            older_left: None,
+            older_offer: None,
             nonce: None
         }
     );

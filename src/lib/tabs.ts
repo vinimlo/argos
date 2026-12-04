@@ -10,7 +10,7 @@ import { isNote } from './note';
  * The lenses of the switch: what the column shows when no tab does. The Volta, like the Panorama,
  * carries no session and is never kept as one's.
  */
-export type Lens = 'panorama' | 'volta' | 'reading' | 'terminal';
+export type Lens = 'panorama' | 'volta' | 'today' | 'reading' | 'queue' | 'terminal';
 
 /** What the column shows: a lens, or the tab of the chosen session on screen. */
 export type View = Lens | 'document';

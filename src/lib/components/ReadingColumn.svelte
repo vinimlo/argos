@@ -28,6 +28,10 @@
 
 	import ColumnPanorama from '$lib/components/ColumnPanorama.svelte';
 	import ColumnVolta from '$lib/components/ColumnVolta.svelte';
+	import ColumnToday from '$lib/components/ColumnToday.svelte';
+	import type { Today } from '$lib/today';
+	import type { QueueView } from '$lib/queue';
+	import ColumnQueue from '$lib/components/ColumnQueue.svelte';
 	import ColumnNote from '$lib/components/ColumnNote.svelte';
 	import ColumnPicture from '$lib/components/ColumnPicture.svelte';
 	import ColumnTabs from '$lib/components/ColumnTabs.svelte';
@@ -116,6 +120,14 @@
 		profiles?: ProfileView[];
 		/** The background process does not keep the book of his asks yet. */
 		voltaOld?: boolean;
+		/** The Hoje argosd last sent, with its profile (the store's `today`). */
+		today?: { profile: string; today: Today } | null;
+		/** The background process does not build the Hoje yet. */
+		todayOld?: boolean;
+		/** The work queue argosd last sent (the store's `queue`). */
+		queue?: QueueView | null;
+		/** The background process does not keep the queue yet. */
+		queueOld?: boolean;
 		/** When he last typed in each row of the rail's profile (`inputMark`). */
 		voltaMark?: string;
 		/** A click on an item of the Volta: its row is chosen, as a rail click. */
@@ -177,6 +189,10 @@
 		profiles = [],
 		voltaOld = false,
 		voltaMark = '',
+		today = null,
+		todayOld = false,
+		queue = null,
+		queueOld = false,
 		onSelectRow = () => {},
 		pendingItems = [],
 		pendingElsewhere = [],
@@ -219,6 +235,8 @@
 			: duckosUp === null &&
 				  view !== 'terminal' &&
 				  view !== 'volta' &&
+				  view !== 'today' &&
+				  view !== 'queue' &&
 				  !pictureOnScreen(view, document) &&
 				  !noteOnScreen(view, document, native)
 				? null
@@ -464,6 +482,21 @@
 					onSelect={onSelectRow}
 				/>
 			{/key}
+		{:else if content?.kind === 'today'}
+			{@const todayProfile = content.profile}
+			<!-- One per profile, as the Volta: another profile's day never shows under this one. -->
+			{#key todayProfile}
+				<ColumnToday
+					today={today && (todayProfile === null || today.profile === todayProfile) ? today.today : null}
+					old={todayOld}
+					ask={() => store.listToday(todayProfile)}
+					see={(at) => store.seeToday(todayProfile, at)}
+					keep={(id) => store.keepToday(id)}
+					onSelect={onSelectRow}
+				/>
+			{/key}
+		{:else if content?.kind === 'queue'}
+			<ColumnQueue {queue} old={queueOld} ask={() => store.listQueue()} />
 		{:else if content?.kind === 'pending'}
 			<PendingList
 				items={pendingItems}

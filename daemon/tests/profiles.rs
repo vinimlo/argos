@@ -150,14 +150,18 @@ fn settings_text(pendencias: &str) -> String {
 fn settings_at(d: &TestDaemon, account: &str, text: &str, at: u64) {
     let dir = d.paths.user_home.join(account);
     fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("settings.json");
-    fs::write(&file, text).unwrap();
+    // Written aside with its time of change, then put in place at once: written in place, the
+    // file had the time of now until it was set back, and a tick in between read the new text
+    // as a change (an intermittent failure of the test below).
+    let aside = dir.join("settings.json.tmp");
+    fs::write(&aside, text).unwrap();
     fs::File::options()
         .write(true)
-        .open(&file)
+        .open(&aside)
         .unwrap()
         .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000 + at))
         .unwrap();
+    fs::rename(&aside, dir.join("settings.json")).unwrap();
 }
 
 /// The settings of an account, with argos-session on and its `pendencias` as given.

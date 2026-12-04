@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hoje, É com você (referência do make compare, textos inventados)</title>
+<style>
+:root { --sheet:#2a2825; --ink:#d4cdbe; --strong:#ede7db; --soft:#a39b8d; --faint:#7d7669; --work:#93cbc2; --gold:#e3c98d; --line:rgb(255 255 255 / 0.065);
+ --ui:-apple-system,BlinkMacSystemFont,'SF Pro Text','Noto Sans','DejaVu Sans',sans-serif; --title:'Newsreader Variable',Georgia,serif; --mono:'JetBrains Mono',Menlo,monospace; color-scheme:dark; }
+* { box-sizing:border-box } p { margin:0 } html,body { margin:0; background:#23211e; color:var(--ink); font:14px/1.45 var(--ui); -webkit-font-smoothing:antialiased }
+.column { width:640px; background:var(--sheet); min-height:100vh; padding:6px 30px 20px }
+header { display:flex; align-items:baseline; justify-content:space-between; margin:2px 0 14px }
+h1 { font:400 30px/1 var(--title); color:var(--strong); margin:0 } header span { color:var(--faint); font-size:12.5px }
+h2 { font:600 11.5px/1 var(--ui); letter-spacing:.09em; text-transform:uppercase; color:var(--soft); margin:0 0 6px; display:flex; justify-content:space-between }
+h2 em { font-style:normal; font-weight:400; letter-spacing:0; text-transform:none; color:var(--faint); font-size:12.5px }
+ul { list-style:none; margin:0; padding:0 }
+li { display:grid; grid-template-columns:78px 1fr; column-gap:14px; padding:6px 0; border-top:1px solid var(--line) } li:first-child { border-top:0 }
+.when { font:500 15px/1.35 var(--ui); color:var(--strong) } .when.old { font-size:12.5px; font-weight:400; color:var(--soft); padding-top:2px }
+.what { font:400 16.5px/1.32 var(--title); color:var(--strong); white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.k { font:500 12px var(--ui); margin-right:6px; color:var(--work) } .k.gold { color:var(--gold) }
+.sub { color:var(--soft); font-size:12.5px; margin-top:1px } code { font:12px var(--mono); color:var(--ink) } .copy { color:var(--soft); text-decoration:underline; margin-left:8px; font-size:12.5px }
+li.split { display:block; font:500 11px var(--ui); letter-spacing:.06em; text-transform:uppercase; color:var(--faint); padding:10px 0 3px }
+.more { color:var(--soft); font-size:13.5px; padding:8px 0 0; border-top:1px solid var(--line); text-decoration:underline }
+.tally { margin-top:24px; padding-top:10px; border-top:1px solid var(--line); color:var(--faint); font-size:12.5px }
+</style>
+</head>
+<body><div class="column">
+<header><h1>Hoje</h1><span>terça-feira, 1 de dezembro</span></header>
+<h2>É com você <em>3 com hora · 17 frentes esperando você</em></h2>
+<ul>
+<li><span class="when">15:30</span><div><p class="what"><span class="k gold">Decisão</span>Escolher a lona da estufa às 15:30</p><p class="sub">a estufa · a estufa espera</p></div></li>
+<li><span class="when">17:30</span><div><p class="what"><span class="k">Fazer</span>Reiniciar o app da feira às 17:30</p><p class="sub">o app da feira · a central leva, pela feira-app</p><p class="sub"><code>bash ~/linhas/feira-reinicio.sh</code><span class="copy">copiar</span></p></div></li>
+<li><span class="when">22:00</span><div><p class="what"><span class="k">Fazer</span>Testar o app no notebook depois das 22:00</p><p class="sub">o notebook da oficina · a oficina espera</p></div></li>
+<li class="split">Sem hora · do mais antigo que ainda espera você</li>
+<li><span class="when old">desde 29/11</span><div><p class="what"><span class="k gold">Decisão</span>Contratar o posto de crescimento da horta?</p><p class="sub">Posto da horta · o chefe de horta ainda pede, no quadro das 13:26</p></div></li>
+<li><span class="when old">desde 30/11</span><div><p class="what"><span class="k gold">Decisão</span>O post do fórum saiu no domingo?</p><p class="sub">Divulgação da feira · o chefe de feira ainda pede, no quadro das 05:01</p></div></li>
+<li><span class="when old">desde 30/11</span><div><p class="what"><span class="k gold">Decisão</span>Os limites do alarme do regador (+1)</p><p class="sub">Alarmes do regador · o chefe de horta ainda pede, no quadro das 13:26</p></div></li>
+<li><span class="when old">desde 30/11</span><div><p class="what"><span class="k">Fazer</span>Uma compra de teste no cartão, pela folha</p><p class="sub">a compra de teste · a compra espera</p></div></li>
+</ul>
+<p class="more">mais 10 esperando você</p>
+<p class="tally">322 abertos nas Pendências: 36 esperam você, acima. Dos outros, 106 você respondeu, 21 trocados por outros, 46 repetidos, 113 ninguém espera mais.</p>
+</div></body>
+</html>

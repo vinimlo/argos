@@ -16,7 +16,8 @@ use argos_core::pause::{self, Paused};
 use argos_core::proto::{Message, PausedAs, Request, SessionView};
 use argos_core::registry::Registry;
 use support::{
-    Opts, TIMEOUT, TestClient, TestDaemon, alive, comes_true_within, reply_error, view, write_janus,
+    Opts, TIMEOUT, TestClient, TestDaemon, alive, comes_true_within, reply_error,
+    resume_everything, view, write_janus,
 };
 
 const A: &str = "f2a9c4e7-1b3d-4f6e-9a8c-2d4b6f8e0a17";
@@ -418,7 +419,7 @@ fn retomar_todas_leaves_the_paused_rows_and_the_waves_wait_for_the_resume() {
     let (rests, _) = idle(&d, &mut c, "parada", A);
     assert_eq!(pause(&mut c), None);
     c.next_sessions(|s| s.iter().any(|v| v.key == rests && !v.open));
-    assert_eq!(reply_error(&c.request(Request::ResumeAll)), None);
+    assert_eq!(reply_error(&resume_everything(&mut c)), None);
     std::thread::sleep(Duration::from_millis(800));
     let r = rail(&d);
     assert!(!view(&r, &closed).open, "the waves wait for the resume");

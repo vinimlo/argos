@@ -14,7 +14,10 @@ fn workflows() -> Vec<(PathBuf, String)> {
     let mut found: Vec<(PathBuf, String)> = fs::read_dir(&dir)
         .expect("the workflows folder")
         .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "yml" || ext == "yaml"))
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext == "yml" || ext == "yaml")
+        })
         .map(|path| {
             let text = fs::read_to_string(&path).unwrap();
             (path, text)
@@ -73,10 +76,13 @@ fn a_fork_never_reaches_a_self_hosted_runner() {
 
 #[test]
 fn the_rule_reads_the_on_block() {
-    let guarded = "on:\n  pull_request:\njobs:\n  a:\n    runs-on: ${{ vars.X || 'ubuntu-latest' }}\n";
+    let guarded =
+        "on:\n  pull_request:\njobs:\n  a:\n    runs-on: ${{ vars.X || 'ubuntu-latest' }}\n";
     assert!(runs_on_pull_requests(guarded));
     let push_only = "on:\n  push:\n    branches: [main]\njobs:\n  a:\n    runs-on: x\n";
     assert!(!runs_on_pull_requests(push_only));
-    assert!(may_pick_self_hosted(" ${{ vars.CI_RUNNER || 'ubuntu-latest' }}"));
+    assert!(may_pick_self_hosted(
+        " ${{ vars.CI_RUNNER || 'ubuntu-latest' }}"
+    ));
     assert!(!may_pick_self_hosted(" macos-15"));
 }

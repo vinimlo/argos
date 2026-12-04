@@ -191,8 +191,13 @@ describe('the profiles', () => {
 	test('Retomar todas asks for the open profile', async () => {
 		const { store, asked } = opened([central, r]);
 		store.setProfile('estudio');
-		expect(await store.resumeProfile()).toBeNull();
-		expect(asked).toEqual([{ op: 'resume_profile', profile: 'estudio' }]);
+		expect((await store.resumeProfile()).error).toBeNull();
+		// The older rows only when asked: a request without `older` is the one it always was.
+		await store.resumeProfile('1700000000000-1');
+		expect(asked).toEqual([
+			{ op: 'resume_profile', profile: 'estudio' },
+			{ op: 'resume_profile', profile: 'estudio', older: '1700000000000-1' }
+		]);
 	});
 
 	test('with nothing chosen, a line leaves the Panorama where they are', () => {
@@ -342,6 +347,33 @@ describe('the sessions store', () => {
 		expect(asked).toEqual([
 			{ op: 'create', name: 'dupla', cwd: '/Users/v/loja', folders: ['/Users/v/agente'] },
 			{ op: 'create', name: 'uma', cwd: '/Users/v/loja' }
+		]);
+	});
+
+	test('a group\'s "+" opens a session in its folder, in its other folders too, waiting for its title', async () => {
+		const { store, asked, replies } = started();
+		replies.push({ error: null, key: 'k5' }, { error: null, key: 'k6' });
+		const loja = { id: 'g1', profile: 'workspace', label: 'Loja', folder: '/Users/v/loja' };
+		expect(await store.createIn(loja, '/Users/v')).toBeNull();
+		await store.createIn({ ...loja, folders: ['/Users/v/api'] }, '/Users/v');
+		expect(asked).toEqual([
+			{ op: 'create', name: 'loja', cwd: '/Users/v/loja', auto_title: true },
+			{ op: 'create', name: 'loja', cwd: '/Users/v/loja', folders: ['/Users/v/api'], auto_title: true }
+		]);
+	});
+
+	test('the groups go by their own lines, the folders only when there are some', async () => {
+		const { store, asked, replies } = started();
+		replies.push(...Array.from({ length: 4 }, () => ({ error: null, key: null })));
+		await store.groupCreate('workspace', 'Loja', '/Users/v/loja');
+		await store.groupCreate('workspace', 'Caixa', '/Users/v/caixa', ['/Users/v/api']);
+		await store.groupEdit('g1', 'Loja nova', ['/Users/v/docs']);
+		await store.groupRemove('g1');
+		expect(asked).toEqual([
+			{ op: 'group_create', profile: 'workspace', label: 'Loja', folder: '/Users/v/loja' },
+			{ op: 'group_create', profile: 'workspace', label: 'Caixa', folder: '/Users/v/caixa', folders: ['/Users/v/api'] },
+			{ op: 'group_edit', group: 'g1', label: 'Loja nova', folders: ['/Users/v/docs'] },
+			{ op: 'group_remove', group: 'g1' }
 		]);
 	});
 

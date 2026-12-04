@@ -77,6 +77,8 @@ fn view(open: bool, paused: Option<PausedAs>) -> SessionView {
         mail: 0,
         empty: false,
         paused,
+        group: None,
+        title: None,
     }
 }
 

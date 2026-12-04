@@ -72,7 +72,7 @@ pub const NOT_SAVED: &str = "O quadro não foi gravado no disco; nada mudou.";
 
 impl Daemon {
     /// The company of `profile` as the perfis file reads now.
-    fn board_company(&self, profile: &str) -> Result<Option<company::Company>, String> {
+    pub(crate) fn board_company(&self, profile: &str) -> Result<Option<company::Company>, String> {
         match fs::read_to_string(self.paths.user_home.join(".config/perfis/empresa.json")) {
             Ok(text) => company::from_json(&text, profile),
             Err(_) => Ok(None),
@@ -111,13 +111,20 @@ impl Daemon {
             return Err(NOT_SAVED.into());
         }
         let mut next = inner.board.clone();
+        let at = now();
+        let before = next
+            .profiles
+            .get(&asker.profile)
+            .and_then(|sheets| sheets.get(sector));
+        let moved_at = board::moved_at(before, &fronts, at);
         next.set(
             &asker.profile,
             sector,
             Sheet {
-                at: now(),
+                at,
                 by: asker.name.clone(),
                 fronts,
+                moved_at,
             },
         );
         if let Err(e) = save(&self.paths.home, &next) {

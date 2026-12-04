@@ -85,6 +85,8 @@ test('a chief learns the board after its vocabulary, and another session does no
   ])
   expect(sections.at(-1)?.text).toBe(BOARD)
   expect(BOARD).toContain('argos_front_board')
+  expect(BOARD).toContain('o curto (onde está → o que vem')
+  expect(VOCABULARY).toContain('argos_remind(at, text, dele: true)')
 })
 
 test('the central learns the board too', async ($, on) => {

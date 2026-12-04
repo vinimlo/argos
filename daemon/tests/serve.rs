@@ -54,6 +54,7 @@ fn create_spawns_and_output_reaches_attached_client() {
         prompt: None,
         folders: vec![],
         nonce: String::new(),
+        auto_title: false,
     });
     assert_eq!(reply_error(&reply), None);
     let key = reply_key(&reply).expect("the reply carries the new key");
@@ -240,6 +241,9 @@ fn restart_marks_open_sessions_closed() {
             asleep: false,
             opened_by: None,
             paused: false,
+            back: false,
+            title: None,
+            auto_title: false,
         }],
     };
     let d = TestDaemon::start(Opts {
@@ -305,6 +309,7 @@ fn create_refuses_taken_name() {
         prompt: None,
         folders: vec![],
         nonce: String::new(),
+        auto_title: false,
     });
     assert_eq!(
         reply_error(&reply).as_deref(),
@@ -323,6 +328,7 @@ fn create_refuses_bad_name() {
         prompt: None,
         folders: vec![],
         nonce: String::new(),
+        auto_title: false,
     });
     assert_eq!(
         reply_error(&reply).as_deref(),

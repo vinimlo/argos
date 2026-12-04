@@ -192,6 +192,38 @@ fn a_request_that_says_it_comes_from_the_chief_but_comes_from_outside_it_is_refu
 }
 
 #[test]
+fn a_rewrite_keeps_when_each_front_last_moved() {
+    let mut d = daemon();
+    // A sector written long ago (at 5), with the vitrine's andou of then.
+    let old = json!({"profiles": {PROFILE: {"loja": {
+        "at": 5, "by": "loja-chefe", "fronts": [front("vitrine")], "andou_em": {"vitrine": 5}
+    }}}});
+    d.restart_with(|home| fs::write(home.join("board.json"), old.to_string()).unwrap());
+    let mut c = d.client();
+    let (chief, _) = c.start_session("loja-chefe", &d.work_str());
+    let moved = |d: &TestDaemon| -> serde_json::Value {
+        let b: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(d.paths.home.join("board.json")).unwrap())
+                .unwrap();
+        b["profiles"][PROFILE]["loja"]["andou_em"].clone()
+    };
+    // The chief writes the whole sector again: the vitrine did not move, the new front did.
+    let mut nova = front("nova");
+    nova["andou"] = json!(["A nova abriu."]);
+    let (_, error) = write(&d, &mut c, &chief, "loja", json!([front("vitrine"), nova]));
+    assert!(!error);
+    let got = moved(&d);
+    assert_eq!(got["vitrine"], json!(5), "{got}");
+    assert!(got["nova"].as_i64().unwrap() > 1_000_000_000, "{got}");
+    // Now the vitrine moves: its time is the write's.
+    let mut vitrine = front("vitrine");
+    vitrine["andou"] = json!(["O teste entrou às 10:00.", "O ok veio."]);
+    let (_, error) = write(&d, &mut c, &chief, "loja", json!([vitrine]));
+    assert!(!error);
+    assert!(moved(&d)["vitrine"].as_i64().unwrap() > 1_000_000_000);
+}
+
+#[test]
 fn a_board_file_that_does_not_read_is_set_aside() {
     let mut d = daemon();
     d.restart_with(|home| fs::write(home.join("board.json"), "{not json").unwrap());

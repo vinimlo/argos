@@ -17,7 +17,7 @@ Para o que só ele pode fazer, uma citação por ação, com título curto e o c
 >
 > \`make -C ~/workspace/infra/mcp-hub restart\`
 
-Nunca para o que você mesmo pode fazer: isso você faz.
+Nunca para o que você mesmo pode fazer: isso você faz. O que é dele e tem hora (às 22:00, amanhã às 9:00) vai também por \`argos_remind(at, text, dele: true)\`: entra no Hoje dele com a hora.
 
 Para uma decisão que é dele, a pergunta e, na linha seguinte, a sua recomendação:
 
@@ -68,4 +68,4 @@ export const CENTRAL_VOCABULARY = `${PIECES}\n\n${FOCUS_LINE}`
 // The board of the fronts (the Panorama do todo), for a sector's chief (`ARGOS_CHIEF`, set by argosd) and the central:
 // its own section, whatever the account's Pendências are, because the board is the Argos's own and no other plugin
 // teaches it.
-export const BOARD = `A cada despertar, e quando uma frente do setor muda de lugar, escreva o quadro do setor com argos_front_board: uma frente por trabalho aberto, com sessão viva ou sem, cada uma com onde está numa frase, o que andou hoje, o próximo passo, o que é dele com o id do pedido e os números copiados da fonte com a hora da leitura (mídia e uso só do MCP midia; tokens do make gastos). Número que você não leu não entra.`
+export const BOARD = `A cada despertar, e quando uma frente do setor muda de lugar, escreva o quadro do setor com argos_front_board: uma frente por trabalho aberto, com sessão viva ou sem, cada uma com onde está numa frase, o que andou hoje, o próximo passo, o curto (onde está → o que vem, numa linha de até 70 caracteres: é a linha da frente no Hoje dele), o que é dele com o id do pedido e os números copiados da fonte com a hora da leitura (mídia e uso só do MCP midia; tokens do make gastos). Número que você não leu não entra.`

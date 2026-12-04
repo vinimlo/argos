@@ -14,6 +14,7 @@ mod confirm_store;
 mod drain;
 mod front_store;
 mod gh;
+mod groups_store;
 mod janus_watch;
 mod jobs;
 #[cfg(target_os = "macos")]
@@ -42,6 +43,7 @@ mod sleep;
 mod store;
 mod talk_store;
 mod terminal;
+mod today_live;
 #[cfg(windows)]
 pub mod trampoline;
 mod transcript;
@@ -66,7 +68,12 @@ pub fn run(paths: Paths, shutdown: watch::Receiver<bool>) -> io::Result<()> {
     let listener = server::bind(&paths.home)?;
     let now = server::now();
     let mut registry = store::load(&paths.home, now)?;
-    registry.after_restart(now);
+    let back = registry.after_restart(now);
+    if back > 0 {
+        eprintln!(
+            "argosd: {back} sessão(ões) fechada(s) pelo reinício voltam sem esperar as 20 acordadas"
+        );
+    }
     let mut mail = mail_store::Mail::load(&paths.home, now);
     // No column terminal lives yet: the shells died with the earlier process, so none keeps a row.
     // A message waiting does, as in every later turn (review of #145).

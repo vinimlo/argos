@@ -223,9 +223,15 @@ fn the_command_says_its_own_exit_and_a_refused_class() {
         &["vaga", "fundo", "--", "/bin/sh", "-c", "kill -9 $$"],
     );
     assert_eq!(code, Some(128 + 9), "{said}");
-    let (code, said) = cli(&home, &["vaga", "local", "--", "/bin/true"]);
+    let (code, said) = cli(&home, &["vaga", "pesada", "--", "/bin/true"]);
     assert_eq!(code, Some(2), "{said}");
-    assert!(said.contains("Classe desconhecida: local."), "{said}");
+    assert!(
+        said.contains("Classe desconhecida: pesada. O vaga leva a classe fundo, local ou leve."),
+        "{said}"
+    );
+    // --segura holds for a pid and runs nothing: a command with it is refused.
+    let (code, said) = cli(&home, &["vaga", "leve", "--segura", "1", "--", "/bin/true"]);
+    assert_eq!(code, Some(2), "{said}");
     let (code, said) = cli(&home, &["vaga", "fundo"]);
     assert_eq!(code, Some(2), "{said}");
     assert!(said.contains("argosd vaga <classe>"), "{said}");
@@ -271,6 +277,7 @@ fn only_the_owner_gives_a_slot_back() {
         class: "fundo".into(),
         key: Some("dono".into()),
         his: false,
+        label: None,
     }));
     let job = Command::new("/bin/sleep").arg("30").spawn().unwrap();
     // Another connection can neither say the job's pid nor give the slot back.
@@ -363,4 +370,367 @@ fn the_central_never_waits_for_a_slot() {
     assert!(!now.contains(&"start-w".to_string()), "{now:?}");
     finish(holder);
     finish(waiting);
+}
+
+/// A shell that holds a slot as an agent's command does: `vaga --segura $$`, then its command,
+/// here a long sleep in the same process. Its first line says the slot came.
+fn holder(home: &Path, class: &str, label: &str) -> Child {
+    Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!(
+            "\"$0\" vaga {class} --segura $$ --rotulo {label} && echo held && exec sleep 60"
+        ))
+        .arg(env!("CARGO_BIN_EXE_argosd"))
+        .env_clear()
+        .env("HOME", home)
+        .env("ARGOS_HOME", home)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("sh runs")
+}
+
+/// Waits for a holder's "held".
+fn held(child: &mut Child) {
+    use std::io::{BufRead, BufReader};
+    let mut line = String::new();
+    BufReader::new(child.stdout.as_mut().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line.trim(), "held");
+}
+
+fn gone(mut child: Child) {
+    child.kill().unwrap();
+    child.wait().unwrap();
+}
+
+#[test]
+fn a_held_slot_follows_the_shell_and_says_its_program() {
+    let d = TestDaemon::start(Opts::default());
+    let home = home(&d);
+    let mut shell = holder(&home, "local", "pytest");
+    held(&mut shell);
+    let (_, list) = cli(&home, &["fila"]);
+    assert!(
+        list.contains("local: 1 de 2 vagas\n  pytest, pid "),
+        "{list}"
+    );
+    // The vaga left at once; the slot is the shell's until it is gone.
+    gone(shell);
+    assert!(comes_true_within(Duration::from_secs(5), || {
+        cli(&home, &["fila"]).1.contains("local: 0 de 2 vagas\n")
+    }));
+}
+
+#[test]
+fn a_held_slot_with_no_pid_is_the_shell_that_asked() {
+    // `--segura` alone lends the slot to vaga's parent, the shell that runs the command next: the
+    // agent's command line carries no `$$`, which a permission rule could not check.
+    let d = TestDaemon::start(Opts::default());
+    let home = home(&d);
+    let mut shell = Command::new("/bin/sh")
+        .arg("-c")
+        .arg("\"$0\" vaga local --segura --rotulo pytest && echo held && exec sleep 60")
+        .arg(env!("CARGO_BIN_EXE_argosd"))
+        .env_clear()
+        .env("HOME", &home)
+        .env("ARGOS_HOME", &home)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("sh runs");
+    held(&mut shell);
+    let (_, list) = cli(&home, &["fila"]);
+    assert!(
+        list.contains(&format!("pytest, pid {}", shell.id())),
+        "{list}"
+    );
+    gone(shell);
+    assert!(comes_true_within(Duration::from_secs(5), || {
+        cli(&home, &["fila"]).1.contains("local: 0 de 2 vagas\n")
+    }));
+}
+
+#[test]
+fn a_held_slot_takes_only_the_askers_own_process() {
+    // A pid that is not the asker, above it or below it (launchd, here) would hold a slot until
+    // argosd starts again: it is refused, and the slot comes back with the connection.
+    let d = TestDaemon::start(Opts::default());
+    let home = home(&d);
+    let (code, said) = cli(&home, &["vaga", "local", "--segura", "1"]);
+    // A held slot's shell stops its command only on a give-up (75): a refusal says why and lets
+    // the command run, as with no argosd.
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains("não é de quem pediu"), "{said}");
+    assert!(comes_true_within(Duration::from_secs(5), || {
+        cli(&home, &["fila"]).1.contains("local: 0 de 2 vagas\n")
+    }));
+}
+
+#[test]
+fn a_third_local_job_waits_and_a_light_command_never_does() {
+    let d = TestDaemon::start(Opts::default());
+    let home = home(&d);
+    let (mut a, mut b) = (holder(&home, "local", "a"), holder(&home, "local", "b"));
+    held(&mut a);
+    held(&mut b);
+    let mut third = holder(&home, "local", "cargo");
+    assert!(comes_true_within(Duration::from_secs(5), || {
+        cli(&home, &["fila"]).1.contains("na fila: cargo")
+    }));
+    // The local slots are full; a light command goes at once all the same.
+    let mut light = holder(&home, "leve", "ls");
+    held(&mut light);
+    let (_, list) = cli(&home, &["fila"]);
+    assert!(
+        list.contains("leve: 1 rodando, sem teto\n  ls, pid "),
+        "{list}"
+    );
+    gone(a);
+    held(&mut third);
+    assert!(cli(&home, &["fila"]).1.contains("cargo, pid "));
+    for shell in [b, third, light] {
+        gone(shell);
+    }
+}
+
+#[test]
+fn the_session_that_asked_names_the_job() {
+    let d = TestDaemon::start(Opts {
+        central: true,
+        table: Some("padrao\tworkspace\n".into()),
+        ..Opts::default()
+    });
+    let home = home(&d);
+    let mut c = d.client();
+    let rail = c.next_sessions(|s| s.iter().any(|v| v.central && v.open && v.pid.is_some()));
+    let central = rail.iter().find(|v| v.central).unwrap().key.clone();
+    c.attach(&central, 80, 24);
+    c.input(
+        &central,
+        &format!(
+            "marca {} {} ls\r",
+            env!("CARGO_BIN_EXE_argosd"),
+            home.display()
+        ),
+    );
+    c.wait_text(&central, "marca-sent:ls");
+    let (_, list) = cli(&home, &["fila"]);
+    assert!(list.contains("  ls · central ("), "{list}");
+}
+
+#[test]
+fn with_no_argosd_a_held_slot_runs_and_is_counted_without_the_command() {
+    let empty = std::env::temp_dir().join(format!("argos-sem-fila-{}", std::process::id()));
+    fs::create_dir_all(&empty).unwrap();
+    for _ in 0..2 {
+        let (code, said) = cli(
+            &empty,
+            &["vaga", "leve", "--segura", "1", "--rotulo", "segredo-xyz"],
+        );
+        assert_eq!(code, Some(0), "{said}");
+        assert!(said.contains("argosd sem fila"), "{said}");
+    }
+    let (code, _) = cli(&empty, &["vaga", "fundo", "--", "/bin/true"]);
+    assert_eq!(code, Some(0));
+    let file = empty.join("sem-fila.log");
+    let text = fs::read_to_string(&file).unwrap();
+    assert_eq!(text.lines().count(), 3, "{text}");
+    assert!(
+        !text.contains("segredo") && !text.contains("true"),
+        "{text}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let _ = fs::remove_dir_all(&empty);
+}
+
+#[test]
+fn the_list_says_the_commands_that_ran_without_the_queue() {
+    let d = TestDaemon::start(Opts::default());
+    let home = home(&d);
+    fs::write(home.join("sem-fila.log"), "1764600000\n1764600060\n").unwrap();
+    let (_, list) = cli(&home, &["fila"]);
+    assert!(
+        list.contains("sem fila: 2 comandos rodaram sem o argosd"),
+        "{list}"
+    );
+}
+
+/// An argosd of before the classes local and leve, as the one of 01/12: it says hello and refuses
+/// every class but fundo with its own phrase. It serves one connection per command, and keeps
+/// what it was asked.
+#[cfg(unix)]
+fn old_argosd(home: &Path) -> std::thread::JoinHandle<Vec<String>> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    // A socket file outlives its listener: the one of the run before goes first.
+    let socket = home.join("argosd.sock");
+    let _ = fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        let mut asked = Vec::new();
+        let Ok((stream, _)) = listener.accept() else {
+            return asked;
+        };
+        let mut writer = stream.try_clone().unwrap();
+        for line in BufReader::new(stream).lines() {
+            let Ok(line) = line else { break };
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let id = v["id"].as_u64().unwrap();
+            asked.push(v["op"].as_str().unwrap_or_default().to_string());
+            let reply = if v["op"] == "vaga" {
+                serde_json::json!({"kind": "reply", "id": id, "error": format!(
+                    "Classe desconhecida: {}. O vaga leva a classe fundo.", v["class"].as_str().unwrap()
+                ), "key": null})
+            } else {
+                serde_json::json!({"kind": "reply", "id": id, "error": null, "key": null})
+            };
+            if writer.write_all(format!("{reply}\n").as_bytes()).is_err() {
+                break;
+            }
+        }
+        asked
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn an_argosd_that_knows_only_fundo_lets_a_new_class_run_and_counts_it() {
+    let home = std::env::temp_dir().join(format!("argos-velho-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    fs::create_dir_all(&home).unwrap();
+    let mark = home.join("rodou");
+    let old = old_argosd(&home);
+    let (code, said) = cli(
+        &home,
+        &[
+            "vaga",
+            "local",
+            "--",
+            "/bin/sh",
+            "-c",
+            &format!("touch {}; exit 4", mark.display()),
+        ],
+    );
+    assert_eq!(code, Some(4), "{said}");
+    assert!(mark.exists(), "the command ran: {said}");
+    assert!(said.contains("argosd sem fila"), "{said}");
+    assert!(said.contains("rodo sem vaga"), "{said}");
+    assert_eq!(old.join().unwrap(), ["hello", "vaga"]);
+    let old = old_argosd(&home);
+    let (code, said) = cli(&home, &["vaga", "leve", "--segura", "1", "--rotulo", "ls"]);
+    assert_eq!(code, Some(0), "{said}");
+    old.join().unwrap();
+    let bare = fs::read_to_string(home.join("sem-fila.log")).unwrap();
+    assert_eq!(bare.lines().count(), 2, "{bare}");
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_class_this_argosd_does_not_know_is_refused_before_asking() {
+    // With no argosd at all: the refusal is the command's own, and nothing runs nor counts.
+    let empty = std::env::temp_dir().join(format!("argos-classe-{}", std::process::id()));
+    fs::create_dir_all(&empty).unwrap();
+    let mark = empty.join("rodou");
+    let (code, said) = cli(
+        &empty,
+        &[
+            "vaga",
+            "pesada",
+            "--",
+            "/bin/sh",
+            "-c",
+            &format!("touch {}", mark.display()),
+        ],
+    );
+    assert_eq!(code, Some(2), "{said}");
+    assert!(
+        said.contains("Classe desconhecida: pesada. O vaga leva a classe fundo, local ou leve."),
+        "{said}"
+    );
+    assert!(!mark.exists());
+    assert!(!empty.join("sem-fila.log").exists());
+    let _ = fs::remove_dir_all(&empty);
+}
+
+#[test]
+fn a_held_slot_never_joins_another_ticket() {
+    // A shell that holds a slot runs its command right after: joining a ticket that waits would
+    // run it with no slot, so --segura takes no key.
+    let d = TestDaemon::start(Opts::default());
+    let (code, said) = cli(
+        &home(&d),
+        &["vaga", "local", "--segura", "1", "--chave", "k"],
+    );
+    assert_eq!(code, Some(2), "{said}");
+    assert!(
+        said.contains("argosd vaga <classe> --segura [<pid>]"),
+        "{said}"
+    );
+    assert!(
+        cli(&home(&d), &["fila"])
+            .1
+            .contains("local: 0 de 2 vagas\n")
+    );
+}
+
+/// An argosd that hangs: it takes the connection and, with `hello`, answers the hello and nothing
+/// after it; without, answers nothing. It holds the connection until the client leaves.
+#[cfg(unix)]
+fn stuck_argosd(home: &Path, hello: bool) -> std::thread::JoinHandle<()> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    let socket = home.join("argosd.sock");
+    let _ = fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        let Ok((stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut writer = stream.try_clone().unwrap();
+        for line in BufReader::new(stream).lines() {
+            let Ok(line) = line else { break };
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if hello && v["op"] == "hello" {
+                let id = v["id"].as_u64().unwrap();
+                let reply =
+                    serde_json::json!({"kind": "reply", "id": id, "error": null, "key": null});
+                let _ = writer.write_all(format!("{reply}\n").as_bytes());
+            }
+        }
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn a_light_slot_never_waits_on_an_argosd_that_does_not_answer() {
+    // Every agent command asks a leve slot: an argosd that hangs must not hang the command. A leve
+    // ask gives argosd a short time and then runs with no slot, counted as with no argosd.
+    for hello in [true, false] {
+        let home = std::env::temp_dir().join(format!("argos-preso-{}-{hello}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        let stuck = stuck_argosd(&home, hello);
+        let began = std::time::Instant::now();
+        let (code, said) = cli(&home, &["vaga", "leve", "--segura", "--rotulo", "ls"]);
+        let took = began.elapsed();
+        assert_eq!(code, Some(0), "hello {hello}: {said}");
+        assert!(
+            took < Duration::from_secs(5),
+            "hello {hello}: took {took:?}"
+        );
+        assert!(said.contains("argosd sem fila"), "hello {hello}: {said}");
+        let bare = fs::read_to_string(home.join("sem-fila.log")).unwrap();
+        assert_eq!(bare.lines().count(), 1, "hello {hello}: {bare}");
+        stuck.join().unwrap();
+        let _ = fs::remove_dir_all(&home);
+    }
 }

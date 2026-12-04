@@ -27,15 +27,17 @@
 		profileLabel,
 		railRows,
 		resumableCount,
+		shownName,
 		stateOf,
 		waitingCount,
 		waitingLine
 	} from '$lib/rail';
 	import { PAUSE_KEY, PAUSE_TIP, RESUME_TIP, bandOf, pauseAction, type PauseView } from '$lib/pause';
 	import { rowDrag } from '$lib/rowDrag';
-	import type { OutsideView, ProfileView, SessionView } from '$lib/types';
+	import type { Group, OutsideView, ProfileView, SessionView } from '$lib/types';
 
 	import type { RailGroup } from '$lib/companyRail';
+	import type { Glass } from '$lib/layout';
 
 	interface Props {
 		groups?: RailGroup[];
@@ -75,12 +77,20 @@
 		onBring: (o: OutsideView) => void;
 		/** "Novo perfil…", the last profile line of the title's menu (slice 3 part D): the dialog opens. */
 		onNewProfile?: () => void;
+		/** A group's "+": a session born at once in its folder. */
+		onGroupNew?: (group: Group) => void;
+		/** A right click on a group's header: edit it or take it away. */
+		onGroupMenu?: (group: Group) => void;
+		/** "Novo grupo", under the list. */
+		onNewGroup?: () => void;
 		/** The pause of every session as argosd says it; none, no button and no band. */
 		pause?: PauseView | null;
 		/** The pause button and the band's Retomar: pauses, or resumes while a pause holds. */
 		onPause?: () => void;
 		/** The rail itself, for Ver todas to move it aside. */
 		element?: HTMLElement;
+		/** The glass he chose in the settings; the frosted one when none is given. */
+		glass?: Glass;
 	}
 
 	let {
@@ -108,9 +118,13 @@
 		onMenu,
 		onBring,
 		onNewProfile,
+		onGroupNew,
+		onGroupMenu,
+		onNewGroup,
 		pause = null,
 		onPause,
-		element = $bindable()
+		element = $bindable(),
+		glass = 'blur'
 	}: Props = $props();
 
 	// The band says the pause in every profile; the button is there only where the system pauses.
@@ -127,6 +141,9 @@
 
 	const rows = $derived(railRows(sessions, profile));
 	const sections = $derived(groups ?? [{ label: '', count: '', rows: listRows(rows) }]);
+	// With sections (the company's sectors, or the groups of folders) a row moves only by Cmd+Opt+arrows
+	// of the plain list: a drag across sections would put it in another group's place.
+	const sectioned = $derived(grouped || sections.length > 1 || sections.some((s) => s.group));
 	const shown = $derived(sections.flatMap(g => g.rows));
 	/** The rows as listed, the central first: the digits and a drag count these, not the whole rail. */
 	const keyOrder = $derived([...rows.filter(r => r.central), ...shown]);
@@ -350,6 +367,13 @@
 		if (!row) {
 			lit.style.opacity = '0';
 			litAt = null;
+			// Faded, it leaves the row it lit: hidden, it still counts in the list's scroll, and a rail
+			// emptied under a far row scrolled on into bare glass (his report of 03/12). The list's
+			// transitionend brings this back once the fade is over.
+			if (getComputedStyle(lit).opacity === '0') {
+				lit.style.transform = '';
+				lit.style.height = '';
+			}
 			return;
 		}
 		const [y, height] = [row.offsetTop, row.offsetHeight];
@@ -381,7 +405,7 @@
 	});
 </script>
 
-<nav class="rail" aria-label="Sessões" bind:this={element}>
+<nav class="rail" aria-label="Sessões" data-glass={glass} bind:this={element}>
 	{#if systemFrame}
 		<div class="edge"></div>
 	{:else}
@@ -497,7 +521,22 @@
 	<div class="list" class:dragging={line !== null} bind:this={list} ontransitionend={place}>
 		<i class="lit" bind:this={lit} aria-hidden="true"></i>
 		{#each sections as section}
-			{#if grouped}<h2 class="company-group">{section.label} <small>{section.count}</small></h2>{/if}
+			{#if section.group}
+				{@const group = section.group}
+				<h2
+					class="company-group folder-group"
+					title={[group.folder, ...(group.folders ?? [])].join('\n')}
+					oncontextmenu={(e) => {
+						e.preventDefault();
+						onGroupMenu?.(group);
+					}}
+				>
+					<span>{group.label}</span>
+					<button class="add" title={`Nova sessão em ${group.label}`} aria-label={`Nova sessão em ${group.label}`} onclick={() => onGroupNew?.(group)}>
+						<svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M8 3v10M3 8h10" /></svg>
+					</button>
+				</h2>
+			{:else if grouped || section.label}<h2 class="company-group">{section.label} <small>{section.count}</small></h2>{/if}
 		{#each section.rows as s, i (s.key)}
 			{@const state = stateOf(s)}
 			{@const key = keyOf(keyOrder, s.key)}
@@ -522,14 +561,14 @@
 						e.preventDefault();
 						onMenu(s);
 					}}
-					onpointerdown={(e) => !grouped && press(e, i, s.key)}
+					onpointerdown={(e) => !sectioned && press(e, i, s.key)}
 					onpointermove={pull}
 					onpointerup={release}
 					onpointercancel={lose}
 					onlostpointercapture={lose}
 				>
 					<i class="dot {state.tone}" aria-hidden="true"></i>
-					<span class="name">{s.name}</span>
+					<span class="name" title={s.title ? s.name : undefined}>{shownName(s)}</span>
 					{#if key}<kbd>{key}</kbd>{/if}
 					<span class="why"><span>{state.text}</span></span>
 				</button>
@@ -551,6 +590,9 @@
 		{#if resumable >= 2}
 			<button class="word all" onclick={onResumeAll}>Retomar todas</button>
 		{/if}
+		{#if onNewGroup && !grouped}
+			<button class="word all" onclick={onNewGroup}>Novo grupo</button>
+		{/if}
 		{#if elsewhere.length}
 			<section class="group">
 				<h2>Fora do argos</h2>
@@ -567,7 +609,7 @@
 			</section>
 		{/if}
 		{#if error && error.key === null && !error.formerPlace}
-			<p class="error" role="alert">{error.text}</p>
+			<p class="error" class:receipt={!!error.older} role={error.older ? 'status' : 'alert'}>{error.text}</p>
 		{/if}
 	</div>
 
@@ -614,6 +656,23 @@
 	.company-switch button[aria-pressed="true"] { color: var(--strong); text-decoration: underline; text-underline-offset: 3px; }
 	.company-group { margin: 12px 8px 4px; color: var(--strong); font: 16px var(--read-title); }
 	.company-group small { display: block; color: var(--soft); font: 12px system-ui; }
+	.folder-group { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+	.folder-group span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+	.folder-group .add {
+		flex: none;
+		display: grid;
+		place-items: center;
+		width: 22px;
+		height: 22px;
+		padding: 0;
+		border: 0;
+		border-radius: 5px;
+		background: none;
+		color: var(--soft);
+		cursor: pointer;
+	}
+	.folder-group .add:hover { background: rgb(255 255 255 / 0.07); color: var(--strong); }
+	.folder-group .add path { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; }
 
 	.rail {
 		display: flex;
@@ -628,6 +687,18 @@
 			inset 0 1px rgb(255 255 255 / 0.1),
 			inset 0 0 0 1px rgb(255 255 255 / 0.045),
 			0 24px 60px rgb(0 0 0 / 0.35);
+	}
+
+	// His choice in the settings (Aparência): the same veil with the sky sharp behind it, or no glass.
+	// Without the blur the window keeps no blurred copy of what is behind the rail.
+	.rail[data-glass='clear'],
+	.rail[data-glass='none'] {
+		-webkit-backdrop-filter: none;
+		backdrop-filter: none;
+	}
+
+	.rail[data-glass='none'] {
+		background: linear-gradient(180deg, #17181d, #131418);
 	}
 
 	// The three buttons of macOS sit here, on the glass.

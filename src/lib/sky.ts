@@ -1,7 +1,7 @@
 // The sky of the hour behind the window, as the approved mockup draws it. It is computed here, away
 // from WebGL: each terminal holds one of the few contexts WebKit gives a page, and a window open all
 // day must not spend frame after frame on a background that hardly moves. A worker runs this at low
-// resolution every few minutes, and CSS slides the clouds.
+// resolution every few minutes, and the clouds slide inside their own small canvas.
 
 export type Rgb = [number, number, number];
 
@@ -25,6 +25,66 @@ const STOPS: [number, string, string, string, string][] = [
 	[21, '#090d19', '#0f1428', '#1c1e30', '#383d60'],
 	[24, '#070a13', '#0c111f', '#141a2c', '#2b3556']
 ];
+
+/** How fast the clouds slide, in pixels of the window a second. */
+export const DRIFT_PX_PER_S = 4;
+
+/**
+ * How far the clouds have slid after `seconds`, in pixels of their canvas `width` pixels wide,
+ * drawn across a window `windowWidth` pixels wide: one window width in `windowWidth / 4` seconds,
+ * then again from the start. Nothing slides before both widths are known.
+ */
+export function cloudShift(seconds: number, width: number, windowWidth: number): number {
+	if (width <= 0 || windowWidth <= 0) return 0;
+	return ((seconds * DRIFT_PX_PER_S * width) / windowWidth) % width;
+}
+
+/** A clock of the time the window shows: the slide stands still while it is hidden. */
+export function visibleClock() {
+	let walked = 0;
+	let since: number | null = null;
+	return {
+		/** The window shows from `now` on (again, if it was hidden). */
+		start(now: number) {
+			since ??= now;
+		},
+		/** The window is hidden from `now` on. */
+		stop(now: number) {
+			if (since === null) return;
+			walked += now - since;
+			since = null;
+		},
+		/** The milliseconds the window has shown, up to `now`. */
+		elapsed(now: number): number {
+			return walked + (since === null ? 0 : now - since);
+		}
+	};
+}
+
+/**
+ * The clouds' layer twice, side by side, at whole pixels, into a canvas twice its width: put once
+ * for each layer the worker paints, never at each step.
+ */
+export function fillDouble(context: Pick<CanvasRenderingContext2D, 'putImageData'>, layer: ImageData): void {
+	context.putImageData(layer, 0, 0);
+	context.putImageData(layer, layer.width, 0);
+}
+
+/**
+ * A step of the slide: the clouds `x` pixels on, one draw from the doubled layer. Never two copies
+ * whose edges meet mid-pixel: in WebKit their two partial covers add up to less than the column
+ * (02/12, the review of the slide: alpha 113 of 128 on that column), a seam that walks with them.
+ */
+export function paintClouds(
+	context: Pick<CanvasRenderingContext2D, 'clearRect'> & { drawImage(image: CanvasImageSource, dx: number, dy: number): void },
+	doubled: CanvasImageSource,
+	width: number,
+	height: number,
+	x: number
+): void {
+	context.clearRect(0, 0, width, height);
+	context.drawImage(doubled, -x, 0);
+}
 
 /** The sky at full light: the sheet of Ver todas. `Sky.svelte` dims it for the working window. */
 const FULL_LIGHT = 1.12;
